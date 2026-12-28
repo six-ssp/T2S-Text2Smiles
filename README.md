@@ -3,7 +3,7 @@
 **Text-Guided Molecule (SMILES) Generation via Aligned Chemical Latent Space & Conditional Rectified Flow**
 
 A clean, zero-leakage, single-GPU (**Colab T4 15GB**) reproducible framework for text-to-SMILES generation:
-1. **Stage 1 — Compact Chemical Latent Space (`ChemVAE`)**: Perceiver-bottleneck Transformer VAE mapping molecules (SELFIES or SMILES) to a smooth, permutation-aware latent space $z_{\text{mol}} \in \mathbb{R}^{K \times d}$ (default $16 \times 32 = 512$ dims) with KL regularization + SMILES-enumeration invariance.
+1. **Stage 1 — Compact Chemical Latent Space (`ChemVAE`)**: Perceiver-bottleneck Transformer VAE mapping molecules (SELFIES or SMILES) to a smooth, permutation-aware latent space $z_{\text{mol}} \in \mathbb{R}^{K \times d}$ (default $32 \times 24 = 768$ dims) with KL regularization + SMILES-enumeration invariance.
 2. **Stage 2 — Explicit Chemical ↔ Text Alignment (`ChemTextAligner`)**: Symmetric InfoNCE (CLIP-style) alignment between the chemical latent space and a **pure scientific text encoder** (`allenai/scibert_scivocab_uncased`, zero downstream SMILES leakage).
 3. **Stage 3A — Direct Mapping Baseline (`DirectMLPProjector`)**: Deterministic projection from SciBERT space into chemical latent space (used to measure Modality Gap & One-to-Many Collapse).
 4. **Stage 3B — Conditional Rectified Flow Prior (`ConditionalRectifiedFlow`)**: Straight-path Flow Matching with AdaLN + Cross-Attention + Classifier-Free Guidance (CFG), sampling diverse chemical latents in **30–50 ODE steps**, followed by frozen decoding to canonical SMILES and optional **Stage-2 alignment reranking (Best-of-N)**.
@@ -14,7 +14,7 @@ A clean, zero-leakage, single-GPU (**Colab T4 15GB**) reproducible framework for
 
 Before building `T2S-Text2Smiles`, we audited the official `LDMol` codebase and its GitHub Issues (`#1`, `#2`, `#4`, `#6`). See [docs/LDMOL_AUDIT.md](docs/LDMOL_AUDIT.md) for the full breakdown:
 - **Zero-leakage text encoder**: Replaces LDMol's frozen `molt5-large-caption2smiles` (which is already fine-tuned on ChEBI-20 caption-to-SMILES, raised in LDMol Issue `#6`) with pure scientific-literature **SciBERT**.
-- **Single-T4 convergence without 8×A100 batch=512**: Replaces LDMol's $127 \times 64$ (8,128-dim) sequence latent + 1000-step naive DDPM DiT (reproducibility gap raised in Issue `#2`) with a compact $16 \times 32$ (512-dim) Perceiver-VAE latent + **Rectified Flow (Flow Matching)**.
+- **Single-T4 convergence without 8×A100 batch=512**: Replaces LDMol's $127 \times 64$ (8,128-dim) sequence latent + 1000-step naive DDPM DiT (reproducibility gap raised in Issue `#2`) with a compact $32 \times 24$ (768-dim) Perceiver-VAE latent + **Rectified Flow (Flow Matching)**.
 - **Transparent public datasets**: Uses strictly reproducible public datasets (**ChEBI-20**, optional **ZINC-250k** / **PubChemSTM**) with InChIKey deduplication and train/test leakage assertions (fixing Issue `#4`).
 - **Clean Colab-native dependencies**: Minimal `requirements.txt` compatible with Colab's preinstalled PyTorch/CUDA (fixing Issue `#1`).
 
@@ -118,41 +118,59 @@ means use valid pairs. Optional CPU FCD compares valid predictions with all refe
 (null without fcd_torch, fewer than two samples, or `--no-fcd`). Use
 `python scripts/eval_metrics.py --smoke-test` for a synthetic check.
 
-## M1: canonical SELFIES reconstruction
+## M1-v2: canonical SELFIES reconstruction
+
+See [the M1-v1 vs M1-v2 comparison](docs/M1_V2_RESULTS.md) for full validation,
+length buckets, the latent scale miss and the measured T4 runtime.
 
 After M0, run `python scripts/train_chem_vae.py --smoke-test` and the local
-pytest suite, then in WSL:
+pytest suite. In WSL, wait for each tmux job to log `[tmux] exit=0` before
+starting the next one:
 
 ```bash
 bash scripts/sync_to_colab.sh
 bash scripts/run_remote_tmux.sh stage1_views 'pytest -v && python scripts/prepare_views.py'
 ssh colab 'tail /content/t2s_work/logs/stage1_views.log'
-# After [tmux] exit=0:
-bash scripts/run_remote_tmux.sh stage1_vae 'python scripts/train_chem_vae.py --auto-resume'
-ssh colab 'tail /content/t2s_work/logs/stage1_vae.log'
-# After [tmux] exit=0, transfer only the two final files to E:\t2s_artifacts\m1:
-bash scripts/pull_artifacts.sh runs m1
+# For comparison when the original v1 checkpoint and report are available:
+bash scripts/run_remote_tmux.sh stage1_diag 'python scripts/diagnose_stage1.py'
+bash scripts/run_remote_tmux.sh unlabeled_v2 'python scripts/prepare_unlabeled_smiles.py'
+bash scripts/pull_artifacts.sh runs m1_v2 metadata
+bash scripts/run_remote_tmux.sh stage1_vae_v2 'pytest -v && python scripts/train_chem_vae.py --auto-resume'
+ssh colab 'tail /content/t2s_work/logs/stage1_vae_v2.log'
+# Transfer metadata, v1 comparison, full metrics and best EMA to E:\t2s_artifacts\m1_v2:
+bash scripts/pull_artifacts.sh runs m1_v2
 ```
 
 `--auto-resume` continues from the last complete epoch in
-`$WORK_ROOT/checkpoints/stage1_vae/latest.pt` (or use `--resume PATH` with that
-training state). Preserve its sibling `best.pt`: this is a compact **EMA
-inference** checkpoint, not optimizer state. Re-running after epoch 60 repeats
-final evaluation. The first epoch warms up the learning rate; subsequent
-epochs use cosine decay. The best checkpoint maximizes greedy canonical
-SMILES exact match on a fixed sample of 512 length-eligible validation rows
-every five epochs, retaining the first maximum.
+`$WORK_ROOT/checkpoints/stage1_vae_v2/latest.pt` (or use `--resume PATH` with
+that training state). Preserve `best_a.pt` and `best.pt` alongside it: these
+are **EMA inference** checkpoints, not optimizer state. Each phase ranks
+checkpoints by greedy canonical exact match and then Morgan on a fixed 512
+eligible validation rows. Re-running after Phase B repeats final evaluation.
+
+Phase A uses 60k PubChemSTM + 50k ZINC (120k if only one source is available)
+and twice the eligible ChEBI training set. InChIKeys are disjoint from all
+three ChEBI splits. Within source, prioritize lengths 60–254, sampling the
+rest uniformly. Fit `data/stage1_unlabeled/vocab_selfies_v2.json` on the
+training union only. Use this vocabulary with the v2 checkpoint downstream.
+Phase A evaluates every three epochs for 15 epochs; if epoch one exceeds
+240 seconds it switches to 80k unlabeled rows and 12 total epochs. Phase B
+starts from the best A EMA, resets AdamW and warmup/cosine decay, and evaluates
+every five epochs over 25 ChEBI-only epochs.
 
 The view generator directly encodes randomized SMILES, requiring a distinct,
 in-vocabulary SELFIES string that round-trips to the original canonical SMILES.
 Molecules without a usable view still contribute canonical CE and KL, not
-paired MSE. The probe samples 500 distinct validation molecules with a usable
+paired cosine distance. Pair eligible ChEBI rows on 25% of batches in A
+and every batch in B once the loss is active. The probe samples 500 distinct validation molecules with a usable
 pair and reports flattened posterior cosine and unnormalized L2 distance.
 `active_dims` counts posterior-mean coordinates with population variance >0.01;
 `kl_raw` is in nats per coordinate, before free bits.
 
-`runs/stage1_vae/metrics.json` includes per-epoch loss history, best EMA hash,
+`runs/stage1_vae_v2/metrics.json` includes per-epoch loss history, best EMA hash,
 full evaluation and up to five length-eligible errors (SELFIES lengths without
 BOS/EOS). `val_all` treats overlength rows as invalid, inexact predictions, not
 truncated inputs; `val_len256` excludes them. Unknown validation symbols are not
-filtered. As in M0, FTS uses valid pairs only. Cross-modal recall needs Stage 2.
+filtered. FTS uses valid pairs only. Novelty excludes all training-union
+molecules; `novelty_vs_chebi` uses only ChEBI for comparison with v1.
+Cross-modal recall needs Stage 2.

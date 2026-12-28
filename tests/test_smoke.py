@@ -240,7 +240,14 @@ def test_vae_paired_loss_and_cached_decode():
     mu, lv = model.encode(enc)
     losses = model.compute_loss(enc_input_ids=enc, dec_target_ids=target, aug_input_ids=target,
                                 kl_free_bits=10, inv_weight=0.1, kl_beta=0.01)
-    torch.testing.assert_close(losses["inv_loss"], (mu - model.encode(target)[0]).square().mean())
+    other = model.encode(target)[0]
+    distance = 1 - torch.cosine_similarity(mu.flatten(1), other.flatten(1))
+    torch.testing.assert_close(losses["inv_loss"], distance.mean())
+    masked = model.compute_loss(enc, target, pair_mask=torch.tensor([True, False]))
+    compact = model.compute_loss(enc, target[:1], pair_indices=torch.tensor([0]))
+    torch.testing.assert_close(masked["inv_loss"], distance[0])
+    torch.testing.assert_close(compact["inv_loss"], distance[0])
+    assert model.compute_loss(enc, target, pair_mask=torch.zeros(2))["inv_loss"] == 0
     assert losses["kl_loss"] == 10
     assert model.kl_per_dim(mu.half(), lv.half()).dtype == torch.float32
     losses["loss"].backward()
@@ -251,7 +258,7 @@ def test_vae_paired_loss_and_cached_decode():
     with torch.no_grad():
         model.to_logvar.bias.copy_(torch.tensor([-100., 100., -100., 100.]))
     lv = model.encode(enc)[1]
-    assert lv.min() == -6 and lv.max() == 2
+    assert lv.min() == -12 and lv.max() == 0
 
 
 @pytest.mark.skipif(not (chemistry.HAS_RDKIT and chemistry.HAS_SELFIES), reason="needs RDKit + SELFIES")
@@ -264,10 +271,11 @@ def test_stage1_training_resume(tmp_path, monkeypatch):
 
     cfg = load_config(root / "configs/default_t4.yaml")
     c = cfg["chem_vae"]
-    assert train.weights(5, c) == (0., 0.)
-    assert train.weights(10, c) == (5e-5, 0.05)
-    assert train.weights(15, c) == (1e-4, 0.1)
-    assert cfg["alignment"]["chem_in_dim"] == c["num_latents"] * c["latent_dim"] == 512
+    assert train.weights(2, c) == (0., 0.)
+    assert train.weights(3, c) == pytest.approx((2e-6, 0.01))
+    assert train.weights(7, c) == (1e-5, 0.05)
+    assert cfg["alignment"]["chem_in_dim"] == c["num_latents"] * c["latent_dim"] == 768
+    assert all(cfg["flow_prior"][k] == c[k] for k in ("num_latents", "latent_dim"))
     tok, rows, val, _ = train.tiny_data()
     rows.append(dict(selfies="[C]" * 31, views=[]))
     samples, _ = train.encode_rows(tok, rows, val, 32)

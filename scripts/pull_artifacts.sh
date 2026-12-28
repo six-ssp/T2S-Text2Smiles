@@ -20,17 +20,42 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
-    if [[ ${2:-} == m1 ]]; then
-      mkdir -p "$dest/m1"
-      for file in runs/stage1_vae/metrics.json checkpoints/stage1_vae/best.pt; do
-        rsync -av --partial -e "${ssh_cmd[*]}" "$COLAB_SSH:$WORK_ROOT/$file" "$dest/m1/"
-      done
-      cd "$dest/m1"
-      python3 - <<'PY'
-import hashlib, json
+    if [[ ${2:-} == m1 || ${2:-} == m1_v2 ]]; then
+      target="$dest/$2"
+      mkdir -p "$target"
+      run=stage1_vae
+      files=()
+      limit=200m
+      if [[ $2 == m1_v2 ]]; then
+        run=stage1_vae_v2
+        files+=(data/stage1_unlabeled/unlabeled_manifest.json
+                data/stage1_unlabeled/vocab_selfies_v2.json runs/stage1_vae/v1_diag.json)
+      fi
+      if [[ $2 == m1_v2 && ${3:-} == metadata ]]; then
+        limit=100k
+      else
+        files+=("runs/$run/metrics.json" "checkpoints/$run/best.pt")
+      fi
+      # Colab permits one SSH connection. Transfer the explicit allowlist together.
+      sources=()
+      for file in "${files[@]}"; do sources+=("$COLAB_SSH:$WORK_ROOT/$file"); done
+      rsync -av --partial-dir=.partial --max-size="$limit" -e "${ssh_cmd[*]}" "${sources[@]}" "$target/"
+      cd "$target"
+      python3 - "$2" "$limit" <<'PY'
+import hashlib, json, sys
 from pathlib import Path
 
+if sys.argv[1] == "m1_v2":
+    meta = json.loads(Path("unlabeled_manifest.json").read_text())
+    if any(meta["overlap"].values()) or meta["vocab_sha256"] != hashlib.sha256(
+            Path("vocab_selfies_v2.json").read_bytes()).hexdigest():
+        raise SystemExit("Check split overlap and vocabulary hash")
+    print("Verified vocabulary and overlap", meta["rows"], meta["overlap"])
+    if sys.argv[2] == "100k":
+        raise SystemExit(0)
 report = json.loads(Path("metrics.json").read_text())
+if sys.argv[1] == "m1_v2" and report["data"]["cache"]["union"] != meta:
+    raise SystemExit("Mismatched corpus manifest")
 with Path("best.pt").open("rb") as f:
     checksum = hashlib.sha256()
     for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -41,10 +66,10 @@ print("Verified best.pt", checksum.hexdigest())
 PY
       exit 0
     fi
-    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1]" >&2; exit 1; }
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]]" >&2; exit 1; }
     rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"
     ;;
-  *) echo "Usage: $0 [m0|runs [m1]]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [m0|runs [m1|m1_v2 [metadata]]]" >&2; exit 1 ;;
 esac

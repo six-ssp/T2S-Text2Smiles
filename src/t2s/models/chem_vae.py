@@ -31,7 +31,7 @@ class PerceiverBlock(nn.Module):
 
 
 class PerceiverChemVAE(nn.Module):
-    """Transformer VAE with 16 x 32 latent coordinates by default."""
+    """Transformer VAE with 32 x 24 latent coordinates by default."""
 
     def __init__(
         self,
@@ -43,11 +43,13 @@ class PerceiverChemVAE(nn.Module):
         n_enc_layers: int = 6,
         n_dec_layers: int = 6,
         d_ff: int = 1536,
-        dropout: float = 0.1,
-        num_latents: int = 16,
-        latent_dim: int = 32,
+        dropout: float = 0.05,
+        num_latents: int = 32,
+        latent_dim: int = 24,
         num_bottleneck_layers: int = 2,
-        kl_free_bits: float = 0.05,
+        kl_free_bits: float = 0.,
+        logvar_min: float = -12.,
+        logvar_max: float = 0.,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -57,6 +59,9 @@ class PerceiverChemVAE(nn.Module):
         self.num_latents = num_latents
         self.latent_dim = latent_dim
         self.kl_free_bits = kl_free_bits
+        if not logvar_min < logvar_max:
+            raise ValueError("Invalid log variance bounds")
+        self.logvar_min, self.logvar_max = logvar_min, logvar_max
 
         self.token_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.pos_emb = nn.Embedding(max_len, d_model)
@@ -127,7 +132,7 @@ class PerceiverChemVAE(nn.Module):
             q = block(q, h, pad_mask)
         q = self.latent_norm(q)
         mu = self.to_mu(q)
-        logvar = self.to_logvar(q).clamp(-6.0, 2.0)
+        logvar = self.to_logvar(q).clamp(self.logvar_min, self.logvar_max)
         return mu, logvar
 
     @staticmethod
@@ -172,15 +177,16 @@ class PerceiverChemVAE(nn.Module):
         self,
         input_ids: Optional[torch.Tensor] = None,
         aug_input_ids: Optional[torch.Tensor] = None,
-        kl_beta: float = 1e-4,
-        inv_weight: float = 0.1,
+        kl_beta: float = 1e-5,
+        inv_weight: float = 0.05,
         *,
         enc_input_ids: Optional[torch.Tensor] = None,
         dec_target_ids: Optional[torch.Tensor] = None,
         pair_mask: Optional[torch.Tensor] = None,
+        pair_indices: Optional[torch.Tensor] = None,
         kl_free_bits: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Use the opposite view as aug_input_ids; MSE is symmetric in the pair."""
+        """Cosine distance to the opposite view, optionally on compact ChEBI-only pairs."""
         enc = enc_input_ids if enc_input_ids is not None else input_ids
         if enc is None:
             raise ValueError("Expected enc_input_ids or input_ids")
@@ -195,7 +201,8 @@ class PerceiverChemVAE(nn.Module):
         inv = kl.new_zeros(())
         if aug_input_ids is not None and inv_weight > 0:
             other, _ = self.encode(aug_input_ids)
-            errors = (mu.float() - other.float()).square().mean((1, 2))
+            paired = mu if pair_indices is None else mu.index_select(0, pair_indices)
+            errors = 1 - F.cosine_similarity(paired.float().flatten(1), other.float().flatten(1), dim=-1)
             if pair_mask is None:
                 inv = errors.mean()
             else:
