@@ -42,7 +42,7 @@ def save_checkpoint(
     if scaler is not None:
         payload["scaler"] = scaler.state_dict()
     if ema_model is not None:
-        payload["ema_model"] = ema_model.state_dict()
+        payload["ema"] = payload["ema_model"] = ema_model.state_dict()
     if extra is not None:
         payload["extra"] = extra
 
@@ -71,8 +71,8 @@ def load_checkpoint(
         scheduler.load_state_dict(ckpt["scheduler"])
     if scaler is not None and "scaler" in ckpt:
         scaler.load_state_dict(ckpt["scaler"])
-    if ema_model is not None and "ema_model" in ckpt:
-        ema_model.load_state_dict(ckpt["ema_model"], strict=strict)
+    if ema_model is not None and ("ema" in ckpt or "ema_model" in ckpt):
+        ema_model.load_state_dict(ckpt.get("ema", ckpt.get("ema_model")), strict=strict)
 
     return {
         "epoch": int(ckpt.get("epoch", 0)),

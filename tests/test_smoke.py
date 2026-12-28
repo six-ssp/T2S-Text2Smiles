@@ -228,3 +228,62 @@ def test_full_pipeline_forward_backward_and_sampling(tmp_path: Path) -> None:
     assert best_z.shape == mu.shape
     assert best_idx.shape == (len(corpus),)
     assert scores.shape == (len(corpus), n_cand)
+
+
+def test_vae_paired_loss_and_cached_decode():
+    set_seed(123)
+    model = PerceiverChemVAE(9, max_len=16, d_model=16, n_heads=2, n_enc_layers=1,
+                             n_dec_layers=2, d_ff=32, dropout=0, num_latents=3, latent_dim=4).eval()
+    assert len(model.blocks) == 2
+    enc = torch.tensor([[1, 5, 6, 2], [1, 6, 2, 0]])
+    target = torch.tensor([[1, 6, 5, 4, 2], [1, 6, 2, 0, 0]])
+    mu, lv = model.encode(enc)
+    losses = model.compute_loss(enc_input_ids=enc, dec_target_ids=target, aug_input_ids=target,
+                                kl_free_bits=10, inv_weight=0.1, kl_beta=0.01)
+    torch.testing.assert_close(losses["inv_loss"], (mu - model.encode(target)[0]).square().mean())
+    assert losses["kl_loss"] == 10
+    assert model.kl_per_dim(mu.half(), lv.half()).dtype == torch.float32
+    losses["loss"].backward()
+    assert model.blocks[0].attn.in_proj_weight.grad is not None
+    cached = model.decode_greedy(mu, 1, 2)
+    model.train()  # with zero dropout this recomputes each prefix for comparison
+    torch.testing.assert_close(cached, model.decode_greedy(mu, 1, 2))
+    with torch.no_grad():
+        model.to_logvar.bias.copy_(torch.tensor([-100., 100., -100., 100.]))
+    lv = model.encode(enc)[1]
+    assert lv.min() == -6 and lv.max() == 2
+
+
+@pytest.mark.skipif(not (chemistry.HAS_RDKIT and chemistry.HAS_SELFIES), reason="needs RDKit + SELFIES")
+def test_stage1_training_resume(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import train_chem_vae as train
+
+    cfg = load_config(root / "configs/default_t4.yaml")
+    c = cfg["chem_vae"]
+    assert train.weights(5, c) == (0., 0.)
+    assert train.weights(10, c) == (5e-5, 0.05)
+    assert train.weights(15, c) == (1e-4, 0.1)
+    assert cfg["alignment"]["chem_in_dim"] == c["num_latents"] * c["latent_dim"] == 512
+    tok, rows, val, _ = train.tiny_data()
+    rows.append(dict(selfies="[C]" * 31, views=[]))
+    samples, _ = train.encode_rows(tok, rows, val, 32)
+    assert len(samples) == 8
+    batch = next(iter(train.loader(samples, 8, 1., 42, True, False)))
+    assert batch["enc_input_ids"].size(1) < 32
+    assert torch.equal(batch["aug_input_ids"], batch["dec_target_ids"])
+    assert not torch.equal(batch["enc_input_ids"], batch["dec_target_ids"])
+    cfg = load_config(root / "configs/smoke_cpu.yaml")
+    args = Namespace(smoke_test=True, resume=None, auto_resume=True)
+    assert train.run(cfg, tmp_path, args) == 2
+    latest = tmp_path / "checkpoints/stage1_vae/latest.pt"
+    state = torch.load(latest, map_location="cpu", weights_only=True)
+    assert {"model", "ema", "optimizer", "scheduler", "scaler", "best_metric"} <= state.keys()
+    assert not latest.with_suffix(".pt.tmp").exists()
+    assert train.run(cfg, tmp_path, args) == 2
+    stats = json.loads((tmp_path / "runs/stage1_vae/metrics.json").read_text())
+    assert stats["val_all"]["count"] == 3 and stats["invariance"]["count"] == 3
+    assert len(stats["history"]) == 1

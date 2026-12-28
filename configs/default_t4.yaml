@@ -8,7 +8,7 @@ project:
 data:
   train_split: "train_no_leak.jsonl"
   representation: "selfies"  # "selfies" (recommended, ~100% valid SMILES) or "smiles"
-  max_mol_len: 128
+  max_mol_len: 256
   max_text_len: 256
   smiles_aug_prob: 0.5
 
@@ -19,18 +19,25 @@ chem_vae:
   n_dec_layers: 6
   d_ff: 1536
   dropout: 0.1
-  num_latents: 8
-  latent_dim: 32          # total latent volume = 8 * 32 = 256 floats
-  kl_beta_max: 0.0005
-  kl_warmup_steps: 4000
+  num_latents: 16
+  latent_dim: 32
+  num_bottleneck_layers: 2
+  kl_beta_max: 1.0e-4
+  kl_free_bits: 0.05
+  kl_warmup_start_epoch: 5
+  kl_warmup_epochs: 10
   inv_loss_weight: 0.1
   batch_size: 64
-  grad_accum: 2
-  lr: 3.0e-4
+  grad_accum: 1
+  lr: 4.0e-4
+  min_lr: 1.0e-5
   weight_decay: 0.01
-  epochs: 40
+  epochs: 60
+  ema_decay: 0.999
+  grad_clip: 1.0
 
 alignment:
+  chem_in_dim: 512
   text_model_name: "allenai/scibert_scivocab_uncased"
   freeze_text_layers: 8   # freeze layers 0..7, fine-tune layers 8..11
   align_dim: 256
@@ -53,6 +60,8 @@ mlp_baseline:
   epochs: 50
 
 flow_prior:
+  num_latents: 16
+  latent_dim: 32
   d_model: 384
   n_heads: 8
   n_layers: 6

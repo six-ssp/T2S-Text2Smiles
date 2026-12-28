@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Dict, Optional, Tuple
 
 import torch
@@ -10,28 +9,45 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class PerceiverChemVAE(nn.Module):
-    """Transformer VAE with learned latent query bottleneck (K slots x latent_dim).
+class PerceiverBlock(nn.Module):
+    """Pre-normalized latent cross-attention, slot self-attention and FFN."""
 
-    Compared to LDMol's 127x64 position-locked latent (8,128 dims), a K=8 x d=32
-    bottleneck (256 dims total) preserves fine-grained chemical topology via decoder
-    cross-attention while remaining permutation-invariant and compact enough for
-    fast Stage-2 alignment and single-T4 Stage-3 Flow Matching.
-    """
+    def __init__(self, width, heads, hidden, dropout):
+        super().__init__()
+        self.cross_norm = nn.LayerNorm(width)
+        self.cross = nn.MultiheadAttention(width, heads, dropout=dropout, batch_first=True)
+        self.self_norm = nn.LayerNorm(width)
+        self.attn = nn.MultiheadAttention(width, heads, dropout=dropout, batch_first=True)
+        self.ff = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, hidden),
+                                nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden, width))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, slots, memory, pad_mask):
+        slots = slots + self.drop(self.cross(self.cross_norm(slots), memory, memory,
+                                             key_padding_mask=pad_mask, need_weights=False)[0])
+        x = self.self_norm(slots)
+        slots = slots + self.drop(self.attn(x, x, x, need_weights=False)[0])
+        return slots + self.drop(self.ff(slots))
+
+
+class PerceiverChemVAE(nn.Module):
+    """Transformer VAE with 16 x 32 latent coordinates by default."""
 
     def __init__(
         self,
         vocab_size: int,
         pad_id: int = 0,
-        max_len: int = 128,
+        max_len: int = 256,
         d_model: int = 384,
         n_heads: int = 6,
         n_enc_layers: int = 6,
         n_dec_layers: int = 6,
         d_ff: int = 1536,
         dropout: float = 0.1,
-        num_latents: int = 8,
+        num_latents: int = 16,
         latent_dim: int = 32,
+        num_bottleneck_layers: int = 2,
+        kl_free_bits: float = 0.05,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -40,6 +56,7 @@ class PerceiverChemVAE(nn.Module):
         self.d_model = d_model
         self.num_latents = num_latents
         self.latent_dim = latent_dim
+        self.kl_free_bits = kl_free_bits
 
         self.token_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
         self.pos_emb = nn.Embedding(max_len, d_model)
@@ -58,17 +75,11 @@ class PerceiverChemVAE(nn.Module):
         self.enc_norm = nn.LayerNorm(d_model)
 
         # Learned Perceiver-style latent queries cross-attending to encoded molecule tokens.
-        self.latent_queries = nn.Parameter(torch.randn(1, num_latents, d_model) * (1.0 / math.sqrt(d_model)))
-        self.latent_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
-        self.latent_norm1 = nn.LayerNorm(d_model)
-        self.latent_ffn = nn.Sequential(
-            nn.Linear(d_model, d_ff),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_ff, d_model),
+        self.latent_queries = nn.Parameter(torch.randn(1, num_latents, d_model) * 0.25)
+        self.blocks = nn.ModuleList(
+            PerceiverBlock(d_model, n_heads, d_ff, dropout) for _ in range(num_bottleneck_layers)
         )
-        self.latent_norm2 = nn.LayerNorm(d_model)
-
+        self.latent_norm = nn.LayerNorm(d_model)
         self.to_mu = nn.Linear(d_model, latent_dim)
         self.to_logvar = nn.Linear(d_model, latent_dim)
 
@@ -112,18 +123,11 @@ class PerceiverChemVAE(nn.Module):
         h = self.enc_norm(self.encoder(x, src_key_padding_mask=pad_mask))
 
         q = self.latent_queries.expand(input_ids.size(0), -1, -1)
-        attn_out, _ = self.latent_attn(
-            query=self.latent_norm1(q),
-            key=h,
-            value=h,
-            key_padding_mask=pad_mask,
-            need_weights=False,
-        )
-        q = q + attn_out
-        q = q + self.latent_ffn(self.latent_norm2(q))
-
+        for block in self.blocks:
+            q = block(q, h, pad_mask)
+        q = self.latent_norm(q)
         mu = self.to_mu(q)
-        logvar = self.to_logvar(q).clamp(-10.0, 10.0)
+        logvar = self.to_logvar(q).clamp(-6.0, 2.0)
         return mu, logvar
 
     @staticmethod
@@ -159,40 +163,77 @@ class PerceiverChemVAE(nn.Module):
         logits = self.decode_logits(z, dec_in)
         return {"logits": logits, "mu": mu, "logvar": logvar, "z": z}
 
+    @staticmethod
+    def kl_per_dim(mu, logvar):
+        lv = logvar.float()
+        return 0.5 * (mu.float().square() + lv.exp() - 1 - lv)
+
     def compute_loss(
         self,
-        input_ids: torch.Tensor,
+        input_ids: Optional[torch.Tensor] = None,
         aug_input_ids: Optional[torch.Tensor] = None,
-        kl_beta: float = 5e-4,
+        kl_beta: float = 1e-4,
         inv_weight: float = 0.1,
+        *,
+        enc_input_ids: Optional[torch.Tensor] = None,
+        dec_target_ids: Optional[torch.Tensor] = None,
+        pair_mask: Optional[torch.Tensor] = None,
+        kl_free_bits: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Compute CE reconstruction + KL regularization + optional SMILES-enumeration invariance."""
-        out = self.forward(input_ids, deterministic=False)
-        logits = out["logits"]
-        targets = input_ids[:, 1:]
-
-        recon_loss = F.cross_entropy(
-            logits.reshape(-1, self.vocab_size),
-            targets.reshape(-1),
-            ignore_index=self.pad_id,
-        )
-        # Compute KL in FP32 for numerical stability under T4 FP16 AMP.
-        mu_f = out["mu"].float()
-        logvar_f = out["logvar"].float()
-        kl_loss = -0.5 * torch.mean(1.0 + logvar_f - mu_f.pow(2) - logvar_f.exp())
-
-        inv_loss = torch.zeros((), device=input_ids.device, dtype=torch.float32)
-        if aug_input_ids is not None and inv_weight > 0.0:
-            mu_aug, _ = self.encode(aug_input_ids)
-            inv_loss = F.mse_loss(mu_f, mu_aug.float())
-
-        total_loss = recon_loss + kl_beta * kl_loss + inv_weight * inv_loss
+        """Use the opposite view as aug_input_ids; MSE is symmetric in the pair."""
+        enc = enc_input_ids if enc_input_ids is not None else input_ids
+        if enc is None:
+            raise ValueError("Expected enc_input_ids or input_ids")
+        target = dec_target_ids if dec_target_ids is not None else enc
+        mu, logvar = self.encode(enc)
+        logits = self.decode_logits(self.reparameterize(mu, logvar), target[:, :-1])
+        recon = F.cross_entropy(logits.flatten(0, 1), target[:, 1:].reshape(-1),
+                                ignore_index=self.pad_id)
+        kl = self.kl_per_dim(mu, logvar)
+        floor = self.kl_free_bits if kl_free_bits is None else kl_free_bits
+        kl_loss = kl.clamp_min(floor).mean()
+        inv = kl.new_zeros(())
+        if aug_input_ids is not None and inv_weight > 0:
+            other, _ = self.encode(aug_input_ids)
+            errors = (mu.float() - other.float()).square().mean((1, 2))
+            if pair_mask is None:
+                inv = errors.mean()
+            else:
+                inv = (errors * pair_mask).sum() / pair_mask.sum().clamp_min(1)
         return {
-            "loss": total_loss,
-            "recon_loss": recon_loss.detach(),
-            "kl_loss": kl_loss.detach(),
-            "inv_loss": inv_loss.detach(),
+            "loss": recon + kl_beta * kl_loss + inv_weight * inv,
+            "recon_loss": recon.detach(), "kl_loss": kl_loss.detach(),
+            "kl_raw": kl.detach().mean(), "inv_loss": inv.detach(),
         }
+
+    @staticmethod
+    def _increment(layer, x, memory, cache, visible):
+        """One pre-LN decoder step. Cache self K/V and static cross K/V at inference."""
+        def attend(attn, inputs, context, name, mask=None):
+            width = inputs.size(-1)
+            heads = attn.num_heads
+
+            def split(t):
+                return t.view(t.size(0), t.size(1), heads, width // heads).transpose(1, 2)
+
+            w, b = attn.in_proj_weight, attn.in_proj_bias
+            if context is None:
+                q, k, v = F.linear(inputs, w, b).chunk(3, -1)
+                if name in cache:
+                    old_k, old_v = cache[name]
+                    k, v = torch.cat((old_k, k), 1), torch.cat((old_v, v), 1)
+                cache[name] = k, v
+            else:
+                q = F.linear(inputs, w[:width], b[:width])
+                if name not in cache:
+                    cache[name] = F.linear(context, w[width:], b[width:]).chunk(2, -1)
+                k, v = cache[name]
+            y = F.scaled_dot_product_attention(split(q), split(k), split(v), attn_mask=mask)
+            return attn.out_proj(y.transpose(1, 2).reshape_as(inputs))
+
+        x = x + attend(layer.self_attn, layer.norm1(x), None, "self", visible)
+        x = x + attend(layer.multihead_attn, layer.norm2(x), memory, "cross")
+        return x + layer.linear2(layer.activation(layer.linear1(layer.norm3(x))))
 
     @torch.no_grad()
     def decode_greedy(
@@ -202,19 +243,25 @@ class PerceiverChemVAE(nn.Module):
         eos_id: int,
         max_len: Optional[int] = None,
     ) -> torch.Tensor:
-        """Autoregressively decode latent tensor `z (B, K, latent_dim)` into token IDs."""
+        """Greedy decoding. Only use incremental KV caching with dropout off."""
         steps = min(max_len or self.max_len, self.max_len)
-        bsz = z.size(0)
-        device = z.device
-        generated = torch.full((bsz, 1), bos_id, dtype=torch.long, device=device)
-        finished = torch.zeros(bsz, dtype=torch.bool, device=device)
-
-        for _ in range(steps - 1):
-            logits = self.decode_logits(z, generated)
-            next_tok = logits[:, -1, :].argmax(dim=-1)
-            next_tok = torch.where(finished, torch.full_like(next_tok, self.pad_id), next_tok)
-            generated = torch.cat([generated, next_tok.unsqueeze(1)], dim=1)
-            finished = finished | next_tok.eq(eos_id)
+        generated = torch.full((len(z), 1), bos_id, dtype=torch.long, device=z.device)
+        finished = torch.zeros(len(z), dtype=torch.bool, device=z.device)
+        if not self.training:
+            memory = self.from_latent(z) + self.latent_pos_emb
+            caches = [{} for _ in self.decoder.layers]
+        for i in range(steps - 1):
+            if self.training:
+                logits = self.decode_logits(z, generated)
+            else:
+                x = self.token_emb(generated[:, -1:]) + self.pos_emb.weight[i]
+                visible = generated[:, None, None, :].ne(self.pad_id)
+                for layer, cache in zip(self.decoder.layers, caches):
+                    x = self._increment(layer, x, memory, cache, visible)
+                logits = self.lm_head(self.dec_norm(x))
+            token = logits[:, -1].argmax(-1).masked_fill(finished, self.pad_id)
+            generated = torch.cat((generated, token[:, None]), 1)
+            finished |= token.eq(eos_id)
             if finished.all():
                 break
         return generated

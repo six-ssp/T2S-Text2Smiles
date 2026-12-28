@@ -20,9 +20,31 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m1 ]]; then
+      mkdir -p "$dest/m1"
+      for file in runs/stage1_vae/metrics.json checkpoints/stage1_vae/best.pt; do
+        rsync -av --partial -e "${ssh_cmd[*]}" "$COLAB_SSH:$WORK_ROOT/$file" "$dest/m1/"
+      done
+      cd "$dest/m1"
+      python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+
+report = json.loads(Path("metrics.json").read_text())
+with Path("best.pt").open("rb") as f:
+    checksum = hashlib.sha256()
+    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+        checksum.update(chunk)
+if report["best_sha256"] != checksum.hexdigest():
+    raise SystemExit("Incomplete run or mismatched best.pt")
+print("Verified best.pt", checksum.hexdigest())
+PY
+      exit 0
+    fi
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1]" >&2; exit 1; }
     rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"
     ;;
-  *) echo "Usage: $0 [m0|runs]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [m0|runs [m1]]" >&2; exit 1 ;;
 esac
