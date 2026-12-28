@@ -1,0 +1,69 @@
+# Full T4-safe training config (NVIDIA Tesla T4 15GB, FP16 AMP only)
+project:
+  name: "T2S-Text2Smiles"
+  seed: 42
+  drive_root: "/content/drive/MyDrive/T2S-Text2Smiles"
+  precision: "fp16"  # T4 does NOT support bf16 or TF32
+
+data:
+  representation: "selfies"  # "selfies" (recommended, ~100% valid SMILES) or "smiles"
+  max_mol_len: 128
+  max_text_len: 256
+  smiles_aug_prob: 0.5
+
+chem_vae:
+  d_model: 384
+  n_heads: 6
+  n_enc_layers: 6
+  n_dec_layers: 6
+  d_ff: 1536
+  dropout: 0.1
+  num_latents: 8
+  latent_dim: 32          # total latent volume = 8 * 32 = 256 floats
+  kl_beta_max: 0.0005
+  kl_warmup_steps: 4000
+  inv_loss_weight: 0.1
+  batch_size: 64
+  grad_accum: 2
+  lr: 3.0e-4
+  weight_decay: 0.01
+  epochs: 40
+
+alignment:
+  text_model_name: "allenai/scibert_scivocab_uncased"
+  freeze_text_layers: 8   # freeze layers 0..7, fine-tune layers 8..11
+  align_dim: 256
+  proj_hidden_dim: 512
+  dropout: 0.1
+  init_temperature: 0.07
+  batch_size: 64
+  grad_accum: 2
+  lr_text: 2.0e-5
+  lr_proj: 3.0e-4
+  weight_decay: 0.01
+  epochs: 25
+
+mlp_baseline:
+  hidden_dim: 512
+  num_blocks: 3
+  dropout: 0.1
+  batch_size: 256
+  lr: 3.0e-4
+  epochs: 50
+
+flow_prior:
+  d_model: 384
+  n_heads: 8
+  n_layers: 6
+  d_ff: 1536
+  dropout: 0.1
+  text_seq_dim: 768       # SciBERT hidden size
+  global_cond_dim: 256    # Stage-2 aligned text vector dim
+  cfg_drop_prob: 0.10
+  batch_size: 128
+  lr: 2.0e-4
+  ema_decay: 0.999
+  epochs: 200
+  sample_steps: 40
+  cfg_scale: 2.2
+  rerank_num_candidates: 8

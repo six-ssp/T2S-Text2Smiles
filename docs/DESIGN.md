@@ -1,0 +1,93 @@
+# T2S-Text2Smiles Technical Design Specification
+
+## 1. Problem Formulation
+
+Given a natural-language chemical description $T$, generate valid, diverse, semantically faithful canonical SMILES strings $S$ by explicitly building and aligning a continuous chemical space $\mathcal{Z}_{\text{chem}}$ with a scientific text space $\mathcal{Z}_{\text{text}}$ encoded by **SciBERT**.
+
+---
+
+## 2. Four-Stage Architecture
+
+```mermaid
+flowchart LR
+    subgraph S1["Stage 1: Chemical Space (ChemVAE)"]
+        M1["SMILES / SELFIES (with SMILES Aug)"] --> Enc["6L Transformer Encoder + K=8 Latent Queries"]
+        Enc --> Z["Latent z_mol (K=8 x d=32 = 256d)"]
+        Z --> Dec["6L Causal Transformer Decoder (Cross-Attn)"]
+        Dec --> Out1["Reconstructed SELFIES -> Canonical SMILES"]
+    end
+
+    subgraph S2["Stage 2: Cross-Modal Alignment"]
+        Z2["Frozen z_mol (256d)"] --> P1["Chem Projector -> e_mol (256d, L2-norm)"]
+        Txt["Text Prompt"] --> SB["SciBERT (768d)"]
+        SB --> P2["Text Projector -> e_text (256d, L2-norm)"]
+        P1 <-->|"Symmetric InfoNCE"| P2
+    end
+
+    subgraph S3["Stage 3B: Conditional Rectified Flow Prior"]
+        Noise["z_0 ~ N(0, I) (8 x 32)"] --> RF["6L Flow Transformer (AdaLN + Cross-Attn)"]
+        SB2["SciBERT Seq + Aligned e_text"] --> RF
+        RF -->|"32-50 ODE Steps + CFG"| Zhat["Generated z_hat (8 x 32)"]
+        Zhat --> Dec2["Frozen Stage-1 Decoder -> SMILES"]
+        Dec2 -->|"Optional Best-of-N"| Rank["Stage-2 Cosine Reranker"]
+    end
+```
+
+---
+
+## 3. Stage-by-Stage Specification
+
+### Stage 1: Perceiver-Bottleneck Chemical VAE (`src/t2s/models/chem_vae.py`)
+
+- **Why Perceiver-Bottleneck ($K=8$ slots $\times$ $d=32$)?**
+  - A single pooled vector often struggles to preserve exact branch/ring topology on complex ChEBI-20 molecules, whereas LDMol's $127 \times 64$ latent (8,128 floats) ties latent slots to SMILES token positions and needs 8×A100 to diffuse.
+  - Using $K=8$ learned latent queries cross-attending to the molecule encoder produces a **256-float compact latent** ($z \in \mathbb{R}^{8 \times 32}$) that is:
+    1. **Rich enough** for >90–95% exact reconstruction via decoder cross-attention;
+    2. **Order-invariant** across randomized SMILES augmentations;
+    3. **Compact enough** to flatten losslessly into a 256-d vector for Stage-2 alignment and train a Flow Prior in hours on 1×T4.
+- **Internal Representation**:
+  - Default: **SELFIES** tokens (`selfies` library), deterministically decoded to RDKit canonical SMILES (`~100%` structural validity).
+  - Ablation mode: **SMILES** regex tokens directly (`tokenizer_mode: smiles`).
+- **Training Objective**:
+  $$\mathcal{L}_{\text{VAE}} = \mathcal{L}_{\text{CE}}(\hat{y}, y) + \beta(t)\, D_{\text{KL}}\!\left(q(z \mid x)\,\|\,\mathcal{N}(0, I)\right) + \lambda_{\text{inv}}\, \|\mu(x_{\text{canon}}) - \mu(x_{\text{aug}})\|_2^2$$
+  - Linear KL warm-up $\beta \in [0, 10^{-3}]$ (prevents posterior collapse while keeping the latent manifold smooth and Gaussian-regularized for Stage 3).
+  - Optional SMILES-enumeration invariance term $\lambda_{\text{inv}}$ forces canonical and randomized SMILES of the same molecule to share the same mean latent $\mu$.
+
+### Stage 2: Chemical ↔ SciBERT Contrastive Alignment (`src/t2s/models/alignment.py`)
+
+- **Text Encoder**: `allenai/scibert_scivocab_uncased` (110M, 768-dim). Default: freeze layers 0–7, fine-tune top 4 layers + pooler (low VRAM, fast adaptation without overfitting ChEBI-20).
+- **Chemical Representation**: Frozen Stage-1 posterior mean $\mu_{\text{mol}} \in \mathbb{R}^{8 \times 32}$ flattened to 256-d, passed through a 2-layer residual MLP projector to L2-normalized $e_{\text{mol}} \in \mathbb{R}^{256}$.
+- **Objective**: Symmetric InfoNCE (CLIP loss) with learnable logit scale $\exp(\alpha)$ clamped to $\le 100$.
+- **Outputs**:
+  1. Verified cross-modal retrieval metrics (`Recall@1`, `Recall@5`, `Recall@10`) on ChEBI-20 val/test.
+  2. Offline FP16 latent cache (`z_mol`, `e_mol`, `e_text`, pooled/downsampled SciBERT token features) saved to Google Drive so Stage 3 runs without SciBERT/VAE in VRAM.
+
+### Stage 3A: Direct Alignment-to-Chemical MLP Baseline (`DirectMLPProjector`)
+
+- **Purpose**: Directly tests the naive hypothesis *"encode text with SciBERT → project into chemical space → decode"*.
+- **Model**: Residual MLP mapping $e_{\text{text}} \in \mathbb{R}^{256} \to \hat{z}_{\text{mol}} \in \mathbb{R}^{8 \times 32}$, trained with MSE + cosine loss.
+- **Expected Diagnostic Outcome**: High speed, decent coarse neighborhood recovery, but visibly lower exact match / Morgan FTS and poor diversity due to **Modality Gap** and **One-to-Many Mean Collapse**.
+
+### Stage 3B: Conditional Rectified Flow Prior (`ConditionalRectifiedFlow`)
+
+- **Formulation (Rectified Flow / Optimal-Transport Flow Matching)**:
+  - Sample $z_0 \sim \mathcal{N}(0, I)$ and data latent $z_1 = z_{\text{mol}}$ (standardized per-channel using training-set mean/std).
+  - Linear interpolation at $t \sim \text{LogitNormal}(0, 1)$ (or $\mathcal{U}[0,1]$):
+    $$z_t = (1 - t)\, z_0 + t\, z_1, \qquad u_{\text{target}} = z_1 - z_0$$
+  - Velocity network $v_\theta(z_t, t, c_{\text{global}}, C_{\text{seq}})$: 6-layer Flow Transformer (`d_model=384`, 8 heads, ~20–30M params) over the $K=8$ latent tokens, modulated by **AdaLN-Zero** from `(timestep + aligned e_text)` and **Cross-Attention** to SciBERT token features `C_seq`.
+  - Loss: $\mathcal{L}_{\text{FM}} = \mathbb{E}\left[\|v_\theta(z_t, t, c) - (z_1 - z_0)\|_2^2\right]$.
+  - **Classifier-Free Guidance (CFG)**: Drop text conditioning with probability $p_{\text{drop}} = 0.10$ during training; sample via 32–50 step **Heun (2nd-order) or Euler ODE** with guidance scale $w \in [1.5, 3.0]$:
+    $$v_{\text{cfg}} = v_\theta(z_t, t, \varnothing) + w \cdot \left(v_\theta(z_t, t, c) - v_\theta(z_t, t, \varnothing)\right)$$
+- **Alignment-Guided Best-of-N Reranking (Synergy with Stage 2)**:
+  - Sample $N \in \{4, 8\}$ candidates from distinct random seeds $z_0^{(i)}$ in a single batched ODE call on T4 (`< 0.2s`), decode to canonical SMILES, filter invalid ones (if in SMILES mode), re-encode via Stage-2 chemical projector, and select the highest cosine similarity $\langle e_{\text{mol}}^{(i)}, e_{\text{text}} \rangle$.
+
+---
+
+## 4. T4 Memory & Runtime Budget
+
+| Stage | GPU Models Loaded | Precision | Batch Size (eff.) | Est. VRAM on T4 |
+| :--- | :--- | :--- | :--- | :--- |
+| Stage 1: ChemVAE | 6L Enc + 6L Dec (~15–20M) | FP16 AMP | 64–128 | ~3–5 GB |
+| Stage 2: SciBERT Align | SciBERT (top 4L) + Projectors | FP16 AMP | 64 (accum 2 → 128) | ~6–9 GB |
+| Stage 3A: MLP Baseline | MLP (~2M, cached latents) | FP16 AMP | 256 | < 1 GB |
+| Stage 3B: Flow Prior | 6L Flow Transformer (~25M, cached) | FP16 AMP | 64–128 | ~2–4 GB |

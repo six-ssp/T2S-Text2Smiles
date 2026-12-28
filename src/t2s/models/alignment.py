@@ -1,0 +1,146 @@
+"""Stage 2: Chemical Space <-> SciBERT Text Space Contrastive Alignment."""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class ResidualProjector(nn.Module):
+    """Two-layer LayerNorm-GELU projection head mapping into the shared L2-normalized space."""
+
+    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(in_dim, hidden_dim)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.mid = nn.Sequential(
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.out_proj = nn.Linear(hidden_dim, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(self.in_proj(x))
+        h = h + self.mid(h)
+        return F.normalize(self.out_proj(h).float(), dim=-1)
+
+
+class SciBERTTextBackbone(nn.Module):
+    """Lazy HuggingFace SciBERT wrapper with configurable bottom-layer freezing.
+
+    Uses `allenai/scibert_scivocab_uncased` (pure scientific pretraining, zero ChEBI-20
+    SMILES leakage — directly avoiding the issue raised in LDMol Issue #6).
+    """
+
+    def __init__(
+        self,
+        model_name: str = "allenai/scibert_scivocab_uncased",
+        freeze_layers: int = 8,
+    ) -> None:
+        super().__init__()
+        from transformers import AutoModel
+
+        self.backbone = AutoModel.from_pretrained(model_name)
+        self.hidden_size = int(self.backbone.config.hidden_size)
+        self._apply_freeze(freeze_layers)
+
+    def _apply_freeze(self, freeze_layers: int) -> None:
+        if freeze_layers <= 0:
+            return
+        for p in self.backbone.embeddings.parameters():
+            p.requires_grad = False
+        layers = getattr(self.backbone.encoder, "layer", [])
+        for idx, layer in enumerate(layers):
+            if idx < freeze_layers:
+                for p in layer.parameters():
+                    p.requires_grad = False
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return `(pooled_vec [B, 768], seq_hidden [B, L, 768])`."""
+        out = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
+        seq_hidden = out.last_hidden_state
+        mask = attention_mask.unsqueeze(-1).type_as(seq_hidden)
+        pooled = (seq_hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+        return pooled, seq_hidden
+
+
+class ChemTextAligner(nn.Module):
+    """Symmetric InfoNCE (CLIP-style) aligner between chemical latent space and text space."""
+
+    def __init__(
+        self,
+        chem_in_dim: int = 256,
+        text_in_dim: int = 768,
+        proj_hidden_dim: int = 512,
+        align_dim: int = 256,
+        dropout: float = 0.1,
+        init_temperature: float = 0.07,
+    ) -> None:
+        super().__init__()
+        self.chem_proj = ResidualProjector(chem_in_dim, proj_hidden_dim, align_dim, dropout=dropout)
+        self.text_proj = ResidualProjector(text_in_dim, proj_hidden_dim, align_dim, dropout=dropout)
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(1.0 / init_temperature), dtype=torch.float32))
+
+    def encode_chem(self, z_mol: torch.Tensor) -> torch.Tensor:
+        """Project chemical latent `(B, K, d)` or `(B, K*d)` -> L2-normalized `(B, align_dim)`."""
+        if z_mol.dim() == 3:
+            z_mol = z_mol.flatten(start_dim=1)
+        return self.chem_proj(z_mol)
+
+    def encode_text(self, text_pooled: torch.Tensor) -> torch.Tensor:
+        """Project pooled text embedding `(B, text_in_dim)` -> L2-normalized `(B, align_dim)`."""
+        return self.text_proj(text_pooled)
+
+    def compute_loss(self, z_mol: torch.Tensor, text_pooled: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Compute FP32-safe symmetric InfoNCE contrastive loss."""
+        e_mol = self.encode_chem(z_mol)
+        e_text = self.encode_text(text_pooled)
+
+        scale = self.logit_scale.float().clamp(max=math.log(100.0)).exp()
+        logits_t2m = scale * (e_text @ e_mol.t())
+        logits_m2t = logits_t2m.t()
+
+        labels = torch.arange(e_mol.size(0), device=e_mol.device)
+        loss_t2m = F.cross_entropy(logits_t2m, labels)
+        loss_m2t = F.cross_entropy(logits_m2t, labels)
+        loss = 0.5 * (loss_t2m + loss_m2t)
+
+        return {
+            "loss": loss,
+            "loss_t2m": loss_t2m.detach(),
+            "loss_m2t": loss_m2t.detach(),
+            "logit_scale": scale.detach(),
+            "e_mol": e_mol.detach(),
+            "e_text": e_text.detach(),
+        }
+
+
+@torch.no_grad()
+def compute_retrieval_metrics(e_text: torch.Tensor, e_mol: torch.Tensor) -> Dict[str, float]:
+    """Compute Text->Mol and Mol->Text Recall@1/5/10 on paired L2-normalized embeddings."""
+    e_t = F.normalize(e_text.float(), dim=-1)
+    e_m = F.normalize(e_mol.float(), dim=-1)
+    sim = e_t @ e_m.t()
+    n = sim.size(0)
+    targets = torch.arange(n, device=sim.device)
+
+    metrics: Dict[str, float] = {}
+    for prefix, mat in (("t2m", sim), ("m2t", sim.t())):
+        ranked = mat.argsort(dim=1, descending=True)
+        for k in (1, 5, 10):
+            kk = min(k, n)
+            hits = ranked[:, :kk].eq(targets.unsqueeze(1)).any(dim=1).float().mean().item()
+            metrics[f"{prefix}_r@{k}"] = hits
+    return metrics
