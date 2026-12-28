@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+import math
+from collections import Counter
+from statistics import mean
+from typing import Dict, Iterable, Optional, Sequence, Set
 
 try:
     from rdkit import Chem, DataStructs, RDLogger
-    from rdkit.Chem import AllChem, MACCSkeys
+    from rdkit.Chem import MACCSkeys, rdFingerprintGenerator
     from rdkit.Chem.inchi import MolToInchiKey
 
     RDLogger.DisableLog("rdApp.*")
@@ -30,10 +33,10 @@ def _require_rdkit() -> None:
 def canonicalize_smiles(smiles: str, isomeric: bool = True) -> Optional[str]:
     """Return canonical SMILES if chemically valid, else None."""
     _require_rdkit()
-    if not smiles:
+    if not smiles or any(ch.isspace() for ch in smiles.strip()):
         return None
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None or not mol.GetNumAtoms():
         return None
     return Chem.MolToSmiles(mol, canonical=True, isomericSmiles=isomeric)
 
@@ -93,69 +96,93 @@ def check_inchikey_leakage(train_smiles: Iterable[str], eval_smiles: Iterable[st
     return train_keys.intersection(eval_keys)
 
 
+def _bleu(preds: Sequence[str], refs: Sequence[str], order: int) -> float:
+    """Character corpus BLEU, clipped per pair, effective order, no smoothing."""
+    pred_len = sum(map(len, preds))
+    if not pred_len:
+        return 0.0
+    log_precisions = []
+    for n in range(1, order + 1):
+        matches = total = 0
+        for pred, ref in zip(preds, refs):
+            if len(pred) < n:
+                continue
+            hyp = Counter(pred[i:i + n] for i in range(len(pred) - n + 1))
+            gold = Counter(ref[i:i + n] for i in range(len(ref) - n + 1))
+            total += sum(hyp.values())
+            matches += sum((hyp & gold).values())
+        if not total:
+            break
+        if not matches:
+            return 0.0
+        log_precisions.append(math.log(matches / total))
+    return math.exp(min(0.0, 1 - sum(map(len, refs)) / pred_len) + mean(log_precisions))
+
+
+def _fcd(valid, references):
+    if min(len(valid), len(references)) < 2:
+        return None
+    try:
+        from fcd_torch import FCD
+    except ModuleNotFoundError as exc:
+        if exc.name == "fcd_torch":
+            return None
+        raise
+    return float(FCD(device="cpu")(gen=valid, ref=references))
+
+
 def evaluate_smiles_predictions(
     preds: Sequence[str],
     refs: Sequence[str],
     train_smiles: Optional[Iterable[str]] = None,
-) -> Dict[str, float]:
-    """Compute standard text-to-SMILES generation metrics via RDKit."""
+    *,
+    compute_fcd: bool = True,
+) -> Dict[str, Optional[float]]:
+    """Score all rows for exact/string metrics; only valid predictions for FTS."""
     _require_rdkit()
-    if len(preds) != len(refs):
-        raise ValueError(f"Length mismatch: {len(preds)} predictions vs {len(refs)} references")
-    n = len(preds)
-    if n == 0:
-        return {}
+    from nltk.metrics.distance import edit_distance
 
-    train_set: Set[str] = set()
-    if train_smiles is not None:
-        train_set = {c for s in train_smiles if (c := canonicalize_smiles(s)) is not None}
+    if len(preds) != len(refs) or not preds:
+        raise ValueError(f"Expected equal non-empty inputs: {len(preds)} predictions vs {len(refs)} references")
 
-    valid_canon: List[str] = []
-    exact_matches = 0
-    maccs_sims: List[float] = []
-    rdk_sims: List[float] = []
-    morgan_sims: List[float] = []
-
-    for pred_s, ref_s in zip(preds, refs):
-        pred_mol = Chem.MolFromSmiles(pred_s) if pred_s else None
-        ref_mol = Chem.MolFromSmiles(ref_s) if ref_s else None
-        if pred_mol is None:
-            continue
-
-        pred_c = Chem.MolToSmiles(pred_mol, canonical=True)
-        valid_canon.append(pred_c)
-
-        if ref_mol is not None:
-            ref_c = Chem.MolToSmiles(ref_mol, canonical=True)
-            if pred_c == ref_c:
-                exact_matches += 1
-
-            maccs_sims.append(
-                DataStructs.FingerprintSimilarity(
-                    MACCSkeys.GenMACCSKeys(pred_mol), MACCSkeys.GenMACCSKeys(ref_mol)
-                )
-            )
-            rdk_sims.append(
-                DataStructs.FingerprintSimilarity(Chem.RDKFingerprint(pred_mol), Chem.RDKFingerprint(ref_mol))
-            )
-            morgan_sims.append(
-                DataStructs.TanimotoSimilarity(
-                    AllChem.GetMorganFingerprintAsBitVect(pred_mol, 2, nBits=2048),
-                    AllChem.GetMorganFingerprintAsBitVect(ref_mol, 2, nBits=2048),
-                )
-            )
-
-    num_valid = len(valid_canon)
-    unique_valid = set(valid_canon)
-    metrics: Dict[str, float] = {
-        "validity": num_valid / n,
-        "uniqueness": (len(unique_valid) / num_valid) if num_valid > 0 else 0.0,
-        "exact_match": exact_matches / n,
-        "maccs_fts": float(sum(maccs_sims) / len(maccs_sims)) if maccs_sims else 0.0,
-        "rdk_fts": float(sum(rdk_sims) / len(rdk_sims)) if rdk_sims else 0.0,
-        "morgan_fts": float(sum(morgan_sims) / len(morgan_sims)) if morgan_sims else 0.0,
+    valid, references = [], []
+    exact = 0
+    morgan = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    fingerprints = {
+        "maccs_fts": MACCSkeys.GenMACCSKeys,
+        "rdk_fts": Chem.RDKFingerprint,
+        "morgan_fts": morgan.GetFingerprint,
     }
-    if train_set and num_valid > 0:
-        novel = [s for s in unique_valid if s not in train_set]
-        metrics["novelty"] = len(novel) / len(unique_valid)
-    return metrics
+    totals = dict.fromkeys(fingerprints, 0.0)
+    for i, (pred, ref) in enumerate(zip(preds, refs), 1):
+        gold = canonicalize_smiles(ref)
+        if not gold:
+            raise ValueError(f"Invalid reference SMILES at row {i}")
+        references.append(gold)
+        canon = canonicalize_smiles(pred)
+        if not canon:
+            continue
+        valid.append(canon)
+        exact += canon == gold
+        a, b = Chem.MolFromSmiles(canon), Chem.MolFromSmiles(gold)
+        for name, fp in fingerprints.items():
+            totals[name] += DataStructs.TanimotoSimilarity(fp(a), fp(b))
+
+    unique = set(valid)
+    novelty = None
+    if train_smiles is not None:
+        train = {canonicalize_smiles(s) for s in train_smiles}
+        if not train or None in train:
+            raise ValueError("Novelty needs valid, non-empty training SMILES")
+        novelty = len(unique - train) / len(unique) if unique else 0.0
+    return {
+        "validity": len(valid) / len(preds),
+        "uniqueness": len(unique) / len(valid) if valid else 0.0,
+        "novelty": novelty,
+        "exact_match": exact / len(preds),
+        "bleu2": _bleu(preds, refs, 2),
+        "bleu4": _bleu(preds, refs, 4),
+        "levenshtein": mean(edit_distance(p, r) for p, r in zip(preds, refs)),
+        **{name: value / len(valid) if valid else 0.0 for name, value in totals.items()},
+        "fcd": _fcd(valid, references) if compute_fcd else None,
+    }

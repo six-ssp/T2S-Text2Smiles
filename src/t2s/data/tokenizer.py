@@ -6,15 +6,16 @@ import json
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence
+from typing import TYPE_CHECKING, Dict, Iterable, List, Sequence
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 # Standard Schwaller SMILES regex pattern (covers brackets, 2-letter atoms, rings, stereo).
 SMILES_REGEX = re.compile(
     r"(\[[^\]]+\]|Br?|Cl?|N|O|S|P|F|I|b|c|n|o|s|p|\(|\)|\.|=|#|-|\+|\\|\/|:|~|@|\?|>|\*|\$|\%[0-9]{2}|[0-9])"
 )
-SELFIES_REGEX = re.compile(r"\[[^\]]+\]")
+SELFIES_REGEX = re.compile(r"\[[^\]]+\]|\.")
 
 SPECIAL_TOKENS = ("<pad>", "<bos>", "<eos>", "<unk>")
 
@@ -89,6 +90,8 @@ class MoleculeTokenizer:
         return "".join(out)
 
     def batch_encode(self, texts: Sequence[str], max_len: int = 128) -> torch.Tensor:
+        import torch
+
         encoded = [self.encode(t, max_len=max_len, add_special_tokens=True) for t in texts]
         batch_max = max((len(x) for x in encoded), default=2)
         tensor = torch.full((len(encoded), batch_max), self.pad_id, dtype=torch.long)

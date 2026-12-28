@@ -60,7 +60,7 @@ flowchart LR
 - **Objective**: Symmetric InfoNCE (CLIP loss) with learnable logit scale $\exp(\alpha)$ clamped to $\le 100$.
 - **Outputs**:
   1. Verified cross-modal retrieval metrics (`Recall@1`, `Recall@5`, `Recall@10`) on ChEBI-20 val/test.
-  2. Offline FP16 latent cache (`z_mol`, `e_mol`, `e_text`, pooled/downsampled SciBERT token features) saved to Google Drive so Stage 3 runs without SciBERT/VAE in VRAM.
+  2. Offline FP16 latent cache (`z_mol`, `e_mol`, `e_text`, pooled/downsampled SciBERT token features) saved to `$WORK_ROOT/latent_cache` on Colab so Stage 3 runs without SciBERT/VAE in VRAM.
 
 ### Stage 3A: Direct Alignment-to-Chemical MLP Baseline (`DirectMLPProjector`)
 

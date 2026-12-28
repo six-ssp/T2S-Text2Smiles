@@ -2,10 +2,11 @@
 project:
   name: "T2S-Text2Smiles"
   seed: 42
-  drive_root: "/content/drive/MyDrive/T2S-Text2Smiles"
+  work_root: "/content/t2s_work"  # WORK_ROOT overrides this on Colab
   precision: "fp16"  # T4 does NOT support bf16 or TF32
 
 data:
+  train_split: "train_no_leak.jsonl"
   representation: "selfies"  # "selfies" (recommended, ~100% valid SMILES) or "smiles"
   max_mol_len: 128
   max_text_len: 256

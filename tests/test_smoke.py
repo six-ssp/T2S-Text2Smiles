@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 from t2s.data.tokenizer import MoleculeTokenizer
+from t2s.utils import chemistry
 from t2s.models import (
     ChemTextAligner,
     ConditionalRectifiedFlow,
@@ -35,6 +40,73 @@ def test_tokenizer_smiles_and_selfies_roundtrip(tmp_path: Path) -> None:
     tok_sf = MoleculeTokenizer(mode="selfies").fit(selfies_corpus)
     ids = tok_sf.encode(selfies_corpus[1], max_len=32)
     assert tok_sf.decode(ids) == selfies_corpus[1]
+    assert tok_sf.tokenize("[C].[O]") == ["[C]", ".", "[O]"]
+
+
+def run_script(name, *args):
+    script = Path(__file__).resolve().parents[1] / "scripts" / name
+    subprocess.run([sys.executable, str(script), *args], check=True)
+
+
+@pytest.mark.skipif(not (chemistry.HAS_RDKIT and chemistry.HAS_SELFIES), reason="needs RDKit + SELFIES")
+def test_prepare_no_leak(tmp_path):
+    run_script("prepare_data.py", "--smoke-test", "--out-dir", tmp_path)
+    stats = json.loads((tmp_path / "data_stats.json").read_text())
+    assert stats["splits"]["train"]["drops"]["invalid_smiles"] == 1
+    for split in ("val", "test"):
+        assert stats["train_inchikey_overlap"][split] == {"raw": 1, "clean": 1, "after": 0}
+        assert stats["manifest"][split + ".jsonl"]["rows"] == 2
+    train = json.loads((tmp_path / "train_no_leak.jsonl").read_text())
+    assert train["smiles"] == "CC"
+    for mode in ("smiles", "selfies"):
+        vocab = MoleculeTokenizer.load(tmp_path / f"vocab_{mode}.json")
+        assert vocab.vocab_size == stats["vocab_sizes"][mode] == 5
+
+
+@pytest.mark.skipif(not (chemistry.HAS_RDKIT and chemistry.HAS_SELFIES), reason="needs RDKit + SELFIES")
+def test_heldout_conversion_failure(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import prepare_data as prep
+
+    encode = prep.smiles_to_selfies
+    monkeypatch.setattr(prep, "smiles_to_selfies", lambda s: None if s == "C.C" else encode(s))
+    stats = prep.prepare(tmp_path, smoke=True)
+    assert stats["splits"]["test"]["selfies_failed_cids"] == ["8"]
+    assert stats["manifest"]["test.jsonl"]["rows"] == 1
+    assert stats["manifest"]["test_rdkit.jsonl"]["rows"] == 2
+
+
+@pytest.mark.skipif(not chemistry.HAS_RDKIT, reason="needs RDKit")
+def test_metrics_chemistry():
+    evaluate = chemistry.evaluate_smiles_predictions
+    metrics = evaluate(["CCCO", "OCCC", "CC", ""], ["CCCO", "CCCO", "CC", "C"], ["CC"], compute_fcd=False)
+    assert metrics["validity"] == metrics["exact_match"] == 0.75
+    assert metrics["uniqueness"] == pytest.approx(2 / 3)
+    assert metrics["novelty"] == 0.5
+    assert metrics["levenshtein"] == 0.75
+    for key in ("maccs_fts", "rdk_fts", "morgan_fts"):
+        assert metrics[key] == 1.0
+    assert 0 < metrics["bleu4"] < metrics["bleu2"] < 1
+    bad = evaluate(["", "CCO garbage"], ["C", "N"])
+    assert bad["validity"] == bad["morgan_fts"] == 0
+    assert bad["novelty"] is bad["fcd"] is None
+    with pytest.raises(ValueError, match="non-empty"):
+        evaluate(["CC"], [])
+    with pytest.raises(ValueError, match="Invalid reference"):
+        evaluate(["CC"], ["?"])
+
+
+@pytest.mark.skipif(not chemistry.HAS_RDKIT, reason="needs RDKit")
+def test_eval_cli(tmp_path):
+    pred = tmp_path / "pred.jsonl"
+    ref = tmp_path / "ref.jsonl"
+    out = tmp_path / "metrics.json"
+    pred.write_text('{"cid":"1","pred_smiles":"CCOC"}\n')
+    ref.write_text('{"cid":1,"smiles":"CCOC"}\n')
+    run_script("eval_metrics.py", "--pred-jsonl", pred, "--ref-jsonl", ref, "--train-jsonl", ref, "--out-json", out)
+    scores = json.loads(out.read_text())
+    assert scores["bleu2"] == scores["bleu4"] == scores["exact_match"] == 1
+    assert scores["levenshtein"] == scores["novelty"] == 0
 
 
 def test_full_pipeline_forward_backward_and_sampling(tmp_path: Path) -> None:

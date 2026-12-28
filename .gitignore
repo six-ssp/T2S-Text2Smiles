@@ -7,6 +7,8 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
+.pytest_tmp/
+*.jsonl
 .mypy_cache/
 .ruff_cache/
 

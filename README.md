@@ -33,7 +33,7 @@ T2S-Text2Smiles/
 │   └── LDMOL_AUDIT.md        # Code + GitHub Issues audit of LDMol and our fixes
 ├── scripts/
 │   ├── sync_to_colab.sh      # One-way rsync from WSL to Colab SSH
-│   ├── colab_bootstrap.sh    # Colab-side environment & Google Drive persistence setup
+│   ├── colab_bootstrap.sh    # Add missing Colab packages and run smoke tests
 │   └── run_remote_tmux.sh    # Run resumable training jobs inside Colab tmux
 ├── src/t2s/
 │   ├── data/tokenizer.py     # SMILES regex & SELFIES tokenizers
@@ -54,15 +54,66 @@ T2S-Text2Smiles/
 ## Disk-Safety & Dev Workflow
 
 - **Source of truth**: Keep only lightweight source code locally (e.g. `E:\project\T2S-Text2Smiles`, accessed in WSL as `/mnt/e/project/T2S-Text2Smiles`). **Never** download large datasets or checkpoints onto `C:\` or WSL `~/` (WSL2 `ext4.vhdx` consumes `C:\`).
-- **Heavy artifacts live on Colab Google Drive**: Datasets, HuggingFace cache (`HF_HOME`), offline cached latents, and checkpoints stay under `/content/drive/MyDrive/T2S-Text2Smiles`.
-- **Execution loop**:
-  1. Edit & run fast local smoke tests (`pytest tests/test_smoke.py`) in WSL/Windows.
-  2. Push code to Colab via `./scripts/sync_to_colab.sh`.
-  3. Launch resumable `fp16` training inside Colab `tmux` via `./scripts/run_remote_tmux.sh`.
+- **Colab workspace**: `/content/t2s_work` on the ephemeral SSD by default. `scripts/colab_env.sh` sets cache paths and only falls back to Drive when MyDrive exists and the SSD workspace does not. An explicit `WORK_ROOT` takes precedence. Runtime termination loses SSD data; tmux protects against SSH disconnects only.
 
-## Quick Verification (Zero-Download Local Smoke Test)
+## M0: from a clean checkout
+
+Run the zero-download tests before syncing. From the repo in Windows PowerShell:
+
+```powershell
+E:\anaconda3\python.exe -m pytest -q tests/test_smoke.py --basetemp="$pwd\.pytest_tmp"
+```
+
+In WSL (the SSH alias defaults to `colab`):
 
 ```bash
-pip install -e . --no-deps
-pytest -q tests/test_smoke.py
+./scripts/sync_to_colab.sh
+ssh colab 'cd /content/T2S-Text2Smiles && bash scripts/colab_bootstrap.sh'
+./scripts/run_remote_tmux.sh m0 'python scripts/prepare_data.py'
+ssh colab 'tail -20 /content/t2s_work/logs/m0.log'
+# Wait for [tmux] exit=0, then back up metadata only to E:\t2s_artifacts\m0
+./scripts/pull_artifacts.sh m0
 ```
+
+For later runs, `./scripts/pull_artifacts.sh runs` pulls only metrics, manifests and best.pt.
+The bootstrap uses the native Colab stack and installs only missing requirements. With
+RDKit and SELFIES installed, `python scripts/prepare_data.py --smoke-test` runs a
+synthetic overlap case without retaining files. No real data is needed for tests.
+
+### ChEBI-20 contract
+
+Under `$WORK_ROOT/data/chebi20`, each JSONL row has `cid`, canonical `smiles`,
+`inchikey`, `selfies` and `description`. Inputs are SHA256-checked at a fixed
+MolT5 commit. Use **train_no_leak.jsonl** for training and novelty. Only this split
+fits vocabularies. The unpruned clean train.jsonl is for auditing. No held-out
+rows are removed for overlap, sequence length or unknown tokens. Raw overlaps count
+distinct full InChIKeys before SELFIES conversion; even a held-out key that fails
+conversion is barred from training.
+If SELFIES conversion fails on a held-out split, an additional `<split>_rdkit.jsonl`
+preserves **all** RDKit-valid references in original order (null SELFIES on failure).
+Use this file for full benchmark evaluation, not the smaller dual-representation subset.
+
+`data_stats.json` includes source URLs, checksums, drop reasons, split hashes and
+linear percentiles. Molecular lengths exclude BOS/EOS; overflow counts include both.
+Vocabulary sizes include pad, BOS, EOS and unknown. Check overflow before choosing
+a length cap: the tokenizer truncates overlong inputs, which can change identity.
+
+### Evaluation on Colab
+
+```bash
+source scripts/colab_env.sh
+data="$WORK_ROOT/data/chebi20"
+python scripts/eval_metrics.py --pred-jsonl predictions.jsonl \
+  --ref-jsonl "$data/test_rdkit.jsonl" --train-jsonl "$data/train_no_leak.jsonl" \
+  --out-json "$WORK_ROOT/runs/example/metrics.json"
+```
+
+Supply one object with `smiles` or `pred_smiles` per reference in order; use an empty
+string for failed predictions. CIDs, when present on both sides, must match.
+Validity and canonical exact match use all rows. Uniqueness is over valid predictions;
+novelty is over distinct valid canonical predictions (null without training input).
+BLEU-2/4 use unsmoothed character corpus BLEU with effective order; mean Levenshtein
+uses the same original strings. MACCS/RDK/Morgan (radius 2, 2048 bits) Tanimoto
+means use valid pairs. Optional CPU FCD compares valid predictions with all references
+(null without fcd_torch, fewer than two samples, or `--no-fcd`). Use
+`python scripts/eval_metrics.py --smoke-test` for a synthetic check.
