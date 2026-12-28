@@ -1,0 +1,442 @@
+"""Read-only T2S training dashboard. Run with --help for connection options."""
+
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+
+
+INDEX = Path(__file__).resolve().parents[1] / "dashboard" / "index.html"
+ARTIFACTS = Path(r"E:\t2s_artifacts")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def number(value):
+    try:
+        n = float(value)
+        return n if math.isfinite(n) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def decode(raw):
+    # NaNs from an unstable run must not break JSON.parse in the browser.
+    return json.loads(raw, parse_float=number, parse_constant=lambda _: None)
+
+
+def disk_health():
+    result = {}
+    for drive in ("C:", "E:"):
+        try:
+            total, used, free = shutil.disk_usage(drive + "\\")
+            gb = free / 2**30
+            result[drive] = dict(free_gb=round(gb, 2), used_pct=round(100 * used / total, 1),
+                                 status="critical" if gb < 15 else "warn" if gb < 25 else "ok")
+        except (OSError, ZeroDivisionError):
+            result[drive] = dict(free_gb=None, used_pct=None, status="unknown")
+    return result
+
+
+ALIASES = {
+    "exact_match": ("val_exact_512", "val_exact", "exact"),
+    "morgan_fts": ("val_morgan_512", "val_morgan", "morgan"),
+    "maccs_fts": ("val_maccs_512", "val_maccs", "maccs"),
+    "validity": ("val_valid_512", "val_valid", "valid"),
+    **{f"t2m_r@{k}": (f"r@{k}", f"recall@{k}", f"t2m_r{k}", f"val_t2m_r@{k}")
+       for k in (1, 5, 10)},
+    **{key: () for key in ("loss", "recon_loss", "inv_loss", "flow_loss", "kl_raw",
+                           "mu_std", "active_dims", "lr", "global_step", "epoch")}
+}
+
+
+def metrics(row):
+    """Canonical plot and comparison keys. Never use train_512 for validation."""
+    values = {str(k).lower(): v for k, v in row.items()}
+    for group in ("metrics", "retrieval", "t2m", "latent", "validation", "val",
+                  "val_len256", "val_all", "test"):
+        obj = values.get(group)
+        if isinstance(obj, dict):
+            values.update({k.lower(): v for k, v in obj.items()})
+    result = {}
+    for key, aliases in ALIASES.items():
+        for field in (key, *aliases):
+            if field in values and number(values[field]) is not None:
+                result[key] = number(values[field])
+                break
+    return result
+
+
+def summarize(report, history):
+    summary = {}
+    normalized = []
+    for row in history:
+        point = metrics(row)
+        normalized.append({**row, **point})
+        summary.update(point)
+        if any(key in point for key in ("exact_match", "t2m_r@1", "morgan_fts")):
+            summary.update(eval_epoch=row.get("epoch"), eval_phase=row.get("phase"))
+    summary.update(metrics(report))
+    pairs = []
+    for key in ("failures", "samples"):
+        examples = report.get(key)
+        if isinstance(examples, list):
+            pairs.extend(x for x in examples if isinstance(x, dict))
+    scope = next((k for k in ("test", "val_all", "val_len256", "validation", "val")
+                  if isinstance(report.get(k), dict)), None)
+    return dict(history=normalized, latest=normalized[-1] if normalized else {}, summary=summary,
+                samples=pairs, best_epoch=report.get("best_epoch"), scope=scope)
+
+
+def load_artifacts(root):
+    root = Path(root)
+    runs, errors = {}, []
+
+    def read(path):
+        try:
+            obj = decode(path.read_bytes())
+            if not isinstance(obj, dict):
+                raise ValueError("expected a JSON object")
+            return obj
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            errors.append(f"{path.parent.name}/{path.name}: {exc}")
+            return None
+
+    stats = read(root / "m0/data_stats.json")
+    diag = read(root / "m1_v2/v1_diag.json")
+    for path in sorted(root.glob("*/metrics.json")):
+        report = read(path)
+        if report is None:
+            continue
+        rows = report.get("history", report.get("epoch_history", []))
+        history = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        run = summarize(report, history)
+        run["complete"] = not ("bests" in report and "best_sha256" not in report)
+        runs[path.parent.name] = run
+    # pull_artifacts.sh places the v1 diagnostic beside v2, not in the v1 folder.
+    if diag and "m1" in runs:
+        for key, value in metrics({"latent": diag.get("latent")}).items():
+            runs["m1"]["summary"].setdefault(key, value)
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors)
+
+
+PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
+FIELD = re.compile(r"([\w@]+)=([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
+PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
+
+
+def parse_log(lines, phase=None):
+    """Keep phase-local epoch numbering; separate partial batches from history."""
+    history, final = [], {}
+    progress = planned = None
+    for line in lines.splitlines() if isinstance(lines, str) else lines:
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                row = decode(line)
+            except ValueError:
+                continue  # e.g. grep saw a partially written line
+            if not isinstance(row, dict):
+                continue
+            if "epoch" in row or "global_step" in row or "step" in row:
+                if row.get("phase") and row["phase"] != phase:
+                    phase, planned = row["phase"], None
+                if phase:
+                    row.setdefault("phase", phase)
+                planned = row.get("planned_epochs", planned)
+                history.append(row)
+                progress = None
+            elif metrics(row) or "failures" in row or isinstance(row.get("samples"), list):
+                final.update(row)
+                progress = None
+            continue
+        header = PHASE.search(line)
+        if header:
+            phase, progress = header[1].upper(), None
+            planned = int(header[2]) if header[2] else None
+        batch = PROGRESS.search(line)
+        if batch:
+            progress = {k: number(v) for k, v in FIELD.findall(line)}
+            progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
+                            phase=phase)
+    return dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
+
+
+# One line across Windows -> WSL. Prefer the newest tmux-backed log, falling
+# back to the most recent finished log. Nothing is written on the remote host.
+REMOTE = " ".join(line.strip() for line in r"""
+root=${WORK_ROOT:-/content/t2s_work};
+if [ ! -d "$root" ] && [ -z "$WORK_ROOT" ] && [ -d /content/drive/MyDrive ]; then
+  root=/content/drive/MyDrive/T2S-Text2Smiles;
+fi;
+echo __GPU__;
+nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits || exit 1;
+echo __TMUX__; tmux ls 2>/dev/null || true;
+echo __LOGS__;
+stat -c '%Y %s %n' "$root"/logs/*.log 2>/dev/null | sort -nr;
+log=; newest=;
+for f in "$root"/logs/*.log; do
+  [ -f "$f" ] || continue;
+  if [ -z "$newest" ] || [ "$f" -nt "$newest" ]; then newest=$f; fi;
+  s=${f##*/};
+  if tmux has-session -t "=${s%.log}" 2>/dev/null && { [ -z "$log" ] || [ "$f" -nt "$log" ]; }; then log=$f; fi;
+done;
+log=${log:-$newest};
+echo __ACTIVE__; echo "$log";
+echo __ROWS__; if [ -n "$log" ]; then grep -E '^\{|^Phase [AB]:' "$log" || true; fi;
+echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
+echo __CHECKPOINTS__; ls -lh "$root"/checkpoints/*/* 2>/dev/null || true
+""".splitlines())
+
+
+def parse_remote(output):
+    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS)__\r?$", output, flags=re.M)
+    sections = {key: val.strip("\r\n") for key, val in zip(parts[1::2], parts[2::2])}
+    if len(sections) != 7 or not sections["GPU"]:
+        raise ValueError("Incomplete SSH telemetry")
+    gpu_line = sections["GPU"].splitlines()[0]
+    name, util, used, total, temp, power = map(str.strip, gpu_line.split(","))
+    gpu = dict(name=name, util_pct=number(util), memory_used_mib=number(used),
+               memory_total_mib=number(total), temperature_c=number(temp), power_w=number(power))
+    logs = []
+    for line in sections["LOGS"].splitlines():
+        mtime, size, path = line.split(maxsplit=2)
+        logs.append(dict(path=path, size=int(size), mtime=int(mtime)))
+    sessions = [s.partition(":")[0] for s in sections["TMUX"].splitlines()]
+    active_log = sections["ACTIVE"]
+    run = parse_log(sections["ROWS"])
+    tail = sections["TAIL"].splitlines()
+    # grep and tail overlap: only use the latter to recover an unfinished batch.
+    run["progress"] = parse_log(tail, run["phase"])["progress"]
+    run["name"] = Path(active_log).stem
+    run["running"] = run["name"] in sessions
+    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log,
+                run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
+
+
+def fetch_remote():
+    cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "colab", REMOTE]
+    proc = subprocess.run(cmd, capture_output=True, timeout=20, encoding="utf-8", errors="replace")
+    if proc.returncode:
+        error = (proc.stderr or proc.stdout).replace("\0", "").strip()
+        # Colab's proxy emits the useful reason before SSH's generic kex error.
+        # Never take over a training monitor's connection.
+        if "Already-active SSH session" in error or "HTTP 429" in error:
+            raise RuntimeError("Colab SSH busy (HTTP 429): another session is connected")
+        raise RuntimeError(error.splitlines()[-1][:180] if error else f"SSH exit {proc.returncode}")
+    return parse_remote(proc.stdout)
+
+
+def merge_snapshot(base, snap):
+    """Accept parse_remote output or a flat snapshot with history and log/tail."""
+    if not isinstance(snap, dict):
+        raise ValueError("expected a snapshot object")
+    snap = snap.get("last_ok_data", snap)
+    if not isinstance(snap, dict):
+        raise ValueError("invalid snapshot data")
+    data = dict(base or {})
+    if isinstance(snap.get("gpu"), dict):
+        data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
+    for key in ("tmux", "tail", "logs", "checkpoints"):
+        value = snap.get(key, snap.get("log") if key == "tail" else None)
+        if isinstance(value, str):
+            value = value.splitlines()
+        if isinstance(value, list):
+            data[key] = value
+
+    report = snap.get("run", snap)
+    if not isinstance(report, dict):
+        raise ValueError("invalid run")
+    old = data.get("run", {})
+    active = snap.get("active_log")
+    sessions = data.get("tmux", [])
+    name = report.get("name") or snap.get("run_name") or (
+        Path(active).stem if active else old.get("name"))
+    if not name and len(sessions) == 1:
+        name = sessions[0]
+    if name != old.get("name"):
+        old = {}
+        data.pop("active_log", None)
+        if "tail" not in snap and "log" not in snap:
+            data.pop("tail", None)
+    if active:
+        data["active_log"] = active
+    has_tail = "tail" in snap or "log" in snap
+    history = report.get("history", snap.get("history", old.get("history", [])))
+    if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
+        raise ValueError("invalid history")
+    phase = report.get("phase") or (history and history[-1].get("phase")) or old.get("phase")
+    tail = parse_log(data.get("tail", []) if has_tail else [], phase)
+    if "history" not in report and "history" not in snap:
+        # A rolling tail can repeat previous epochs; replace rather than duplicate them.
+        def point_id(row):
+            return row.get("phase"), row.get("epoch"), row.get("global_step", row.get("step"))
+
+        points = {point_id(row): row for row in history}
+        points.update((point_id(row), row) for row in tail["history"])
+        history = list(points.values())
+    run = summarize(report, history)
+    run["summary"] = {**old.get("summary", {}), **run["summary"],
+                      **metrics(report.get("summary", {}))}
+    if "samples" not in report and "failures" not in report:
+        run["samples"] = old.get("samples", [])
+    for key in ("phase", "planned_epochs", "best_epoch", "scope"):
+        run[key] = report.get(key, run.get(key) or old.get(key))
+    run["phase"] = tail["phase"]
+    run["planned_epochs"] = tail["planned_epochs"] or run["planned_epochs"]
+    progress = tail["progress"] if has_tail else (
+        None if "history" in report else old.get("progress"))
+    run.update(name=name, progress=report.get("progress", progress),
+               running=report.get("running", name in sessions))
+    data["run"] = run
+    return data
+
+
+def apply_snapshot(root, colab):
+    path = Path(root) / "live_colab.json"
+    stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    busy = "429" in (colab["error"] or "")
+    if not busy and colab["last_ok_at"] and stamp <= datetime.fromisoformat(colab["last_ok_at"]):
+        return
+    if colab.get("snapshot_at") and stamp <= datetime.fromisoformat(colab["snapshot_at"]):
+        return
+    data = merge_snapshot(colab["last_ok_data"], decode(path.read_bytes()))
+    colab.update(last_ok_data=data, snapshot_at=stamp.isoformat())
+
+
+class Telemetry:
+    """Single writer, immutable published snapshots. No I/O under the state lock."""
+
+    def __init__(self, root=ARTIFACTS, interval=20, remote=True):
+        self.root, self.interval = root, interval
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.poll, name="t2s-poller", daemon=True)
+        self.state = dict(updated_at=None, revision=0, polling=False, disks={},
+                          local=dict(m0=None, runs={}, errors=[]),
+                          colab=dict(enabled=remote, online=False, error=None,
+                                     last_ok_at=None, last_ok_data=None, snapshot_at=None))
+
+    def snapshot(self):
+        with self.lock:
+            return self.state
+
+    def publish(self, **changes):
+        with self.lock:
+            self.state = {**self.state, **changes}
+
+    def refresh(self):
+        previous = self.snapshot()
+        colab = previous["colab"].copy()
+        try:
+            local = load_artifacts(self.root)
+        except Exception as exc:
+            local = dict(previous["local"], errors=[str(exc)[:180]])
+        self.publish(disks=disk_health(), local=local, polling=True)
+        if colab["enabled"]:
+            try:
+                data = fetch_remote()
+                colab.update(online=True, error=None, last_ok_at=datetime.now(timezone.utc).isoformat(),
+                             last_ok_data=data, snapshot_at=None)
+            except subprocess.TimeoutExpired:
+                colab.update(online=False, error="WSL SSH timed out after 20s")
+            except Exception as exc:
+                colab.update(online=False, error=str(exc)[:180])
+        try:
+            apply_snapshot(self.root, colab)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            # The monitor may still be writing; keep the last usable data.
+            local = dict(local, errors=[*local["errors"], "live_colab.json"])
+        self.publish(local=local, colab=colab, updated_at=now(),
+                     revision=previous["revision"] + 1, polling=False)
+
+    def poll(self):
+        while not self.stop.is_set():
+            self.wake.clear()
+            self.refresh()
+            self.wake.wait(self.interval)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_body(self, body, mime="application/json"):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.partition("?")[0]
+        if path == "/":
+            self.send_body(INDEX.read_bytes(), "text/html; charset=utf-8")
+        elif path == "/health":
+            self.send_body(b'{"status":"ok"}')
+        elif path == "/api/state":
+            snapshot = self.server.telemetry.snapshot()
+            self.send_body(json.dumps(snapshot, allow_nan=False, separators=(",", ":")).encode())
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path != "/api/refresh":
+            return self.send_error(404)
+        self.server.telemetry.wake.set()
+        self.send_body(b'{"triggered":true}')
+
+
+class DashboardServer(ThreadingHTTPServer):
+    def __init__(self, address, telemetry):
+        self.telemetry = telemetry
+        super().__init__(address, Handler)
+        telemetry.thread.start()
+
+    def server_close(self):
+        super().server_close()
+        self.telemetry.stop.set()
+        self.telemetry.wake.set()
+        if self.telemetry.thread.is_alive():
+            self.telemetry.thread.join(timeout=22)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--artifacts-dir", type=Path, default=ARTIFACTS)
+    parser.add_argument("--poll-interval", type=float, default=20)
+    parser.add_argument("--no-remote", action="store_true")
+    parser.add_argument("--smoke-test", action="store_true")
+    args = parser.parse_args()
+    if args.smoke_test:
+        run = parse_log('Phase A: 2 epochs\n{"epoch":1,"loss":0.2}\nepoch=2 batch=1/5 loss=0.1')
+        assert run["latest"]["loss"] == 0.2 and run["progress"]["phase"] == "A"
+        assert INDEX.is_file()
+        return
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        parser.error("--poll-interval must be positive and finite")
+    telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote)
+    with DashboardServer((args.host, args.port), telemetry) as server:
+        print(f"Dashboard: http://{args.host}:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

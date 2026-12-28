@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T2S-Text2Smiles · 实时训练看板</title>
+<style>
+:root{color-scheme:dark;--bg:#090e16;--card:#101924;--line:#233141;--fg:#edf4fc;--dim:#96a8be;--muted:#788ca5;--mint:#42dfbf;--blue:#70acff;--gold:#ffbe71;--purple:#bb99ff;--mono:Consolas,"SFMono-Regular",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 14% 0,#11243175,transparent 43rem),var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1560px,95%);margin:auto;padding:23px 0 38px}
+h1,h2,h3,p{margin:0}h1{font-size:21px;letter-spacing:-.6px}h1 span{color:var(--dim);font-weight:400;font-size:17px;letter-spacing:0}
+h2{font-size:17px;letter-spacing:-.3px;font-weight:600}h3{font-size:15px;letter-spacing:-.2px;font-weight:600}
+header,.row,.between,.tools,.sectionhead,.pill,.toggle,.legend,.heading,button{display:flex;align-items:center;gap:9px}
+header,.between,.sectionhead{justify-content:space-between}
+header,.tools,.sectionhead,.legend,.row{flex-wrap:wrap}
+header{margin-bottom:20px}.brand{gap:13px;flex-wrap:nowrap}.brand>svg{width:41px;height:41px;flex:none}
+.icon{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.tools{gap:20px;color:var(--dim);font-size:13px}
+button,select{font:inherit;color:var(--fg);border:1px solid #334659;border-radius:8px;background:#152233;padding:8px 12px;cursor:pointer}
+select{max-width:100%;min-width:205px;font-size:13px}
+button:hover,select:hover{border-color:var(--mint)}
+button:disabled{cursor:wait;opacity:.65}
+#refresh{background:var(--mint);color:#06241f;font-weight:650;border:0;padding:10px 16px}
+#refresh:hover{background:#7aefcf}#refresh:disabled svg{animation:spin 1.2s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+input{appearance:none;margin:0;width:31px;height:17px;border-radius:20px;background:#364557;cursor:pointer;padding:3px}
+input:before{content:"";display:block;background:#fff;width:11px;height:11px;border-radius:50%;transition:transform .18s}
+input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)}
+.toggle{cursor:pointer;font-size:12px;color:var(--dim);white-space:nowrap}
+#clock{font-family:var(--mono);color:var(--fg)}
+.panel,.stage{background:linear-gradient(125deg,#14213099,transparent 65%),var(--card);border:1px solid var(--line);border-radius:13px;min-width:0}
+#telemetry{display:grid;grid-template-columns:1.12fr .68fr 1.2fr .64fr .64fr 1.1fr minmax(172px,1fr);align-items:center;padding:18px 0}
+.stat{padding:0 clamp(14px,1.45vw,26px);min-width:0}
+.stat+.stat{border-left:1px solid var(--line)}
+.label{font-size:11px;letter-spacing:1px;text-transform:uppercase;font-weight:600;color:var(--dim);display:flex;align-items:center;gap:7px}
+.label svg{width:15px;height:15px}
+.reading{font:600 21px/1.3 var(--mono);margin-top:6px;letter-spacing:-.5px}
+.unit,small,.sub{font:12px/1.5 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--dim);letter-spacing:0}
+#gpu{font-size:17px;font-weight:600;margin-top:5px}
+.pill{display:inline-flex;gap:6px;white-space:nowrap;border-radius:20px;font:600 11px/1.6 "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;padding:2px 9px;color:var(--dim);background:#8295b212}
+.dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.ok,.completed{color:var(--mint);background:#28e2bd13}.warn,.stale{color:var(--gold);background:#ffb55015}.critical{color:#ff8c98;background:#ef567422}
+.running{color:var(--blue);background:#5ea2ff20}
+.running .dot,.online .dot{box-shadow:0 0 0 3px #7ecfff1f}
+.bar{height:5px;border-radius:5px;background:#2a3949;overflow:hidden;min-width:45px}
+.bar i{display:block;background:var(--blue);height:100%;border-radius:inherit}
+#vram{font-size:16px;margin:5px 0 6px;white-space:nowrap}
+#tmux{font:13px/1.45 var(--mono);color:var(--mint);overflow-wrap:anywhere;margin-top:7px}
+#disks{display:grid;gap:6px;justify-items:start}
+#disks .pill{font:12px/1.6 var(--mono);padding:3px 9px}
+.notice:not(:empty){margin-top:12px;padding:9px 14px;color:var(--gold);font-size:13px;border-left:2px solid;background:#ffb6540c;overflow-wrap:anywhere}
+.sectionhead{margin:23px 0 12px}.heading>.icon{color:var(--mint);width:19px;height:19px}
+#pipeline{display:grid;grid-template-columns:repeat(6,1fr);gap:16px}
+.stage{position:relative;padding:14px 15px;color:var(--dim)}
+.stage:not(:last-child):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
+.stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
+.stage.completed{background:linear-gradient(125deg,#10292c,#101b25);border-color:#1e4146}
+.stage b{font:600 13px var(--mono);white-space:nowrap}.completed b{color:var(--mint)}.running b{color:var(--blue)}
+.stage h3{color:var(--fg);margin:12px 0 3px}.stage.pending h3{color:#adbbcd}
+.stage p{font-size:12px}.stage .between{gap:4px;flex-wrap:wrap}
+#runInfo{display:flex;align-items:center;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--dim)}
+#runInfo .bar{width:85px}#runInfo b{color:var(--fg);font-family:var(--mono);font-weight:500}
+.charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.chart{padding:17px 17px 11px;position:relative;overflow:hidden}
+.chart .between{align-items:baseline;flex-wrap:wrap;gap:2px}
+.hero{font:600 20px var(--mono);letter-spacing:-.6px}
+.legend{gap:6px 13px;margin:10px 0 4px;min-height:20px;color:var(--dim);font-size:12px}
+.legend span{display:flex;align-items:center;gap:6px}.swatch{width:13px;height:3px;border-radius:3px}
+.plot{height:215px;position:relative;touch-action:pan-y}
+.plot>svg{width:100%;height:100%;overflow:visible;display:block;cursor:crosshair}
+.plot text{fill:#899eb6;font:11px var(--mono)}
+.plot .value{fill:var(--fg);font-weight:bold}
+.empty{height:100%;display:grid;place-content:center;text-align:center;font-size:13px;color:var(--muted);gap:8px}
+.empty .icon{width:28px;height:28px;margin:auto;opacity:.65}
+.tip{position:absolute;pointer-events:none;z-index:2;background:#09121ef5;box-shadow:0 5px 22px #0007;border:1px solid #354861;border-radius:8px;padding:9px 12px;min-width:148px;top:5px;font:12px/1.8 var(--mono)}
+.tip strong{display:block;color:var(--dim);font-weight:400}
+.tableBox{overflow-x:auto}
+table{border-collapse:collapse;width:100%;text-align:right;font:13px var(--mono);white-space:nowrap}
+th,td{padding:13px 17px}th{font:500 12px "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--dim);background:#18253599}
+td{border-top:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
+tbody tr:hover{background:#253a5144}tr.active{background:#316d9c13;color:#a9d2ff}td .sub{margin-left:10px}
+.bottom{display:grid;grid-template-columns:1.16fr 1fr;gap:16px;margin-top:22px}
+.bottom article{overflow:hidden}
+.bottom .between{padding:15px 17px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+#logName{color:var(--dim);font:12px var(--mono);padding:10px 17px;overflow-wrap:anywhere}
+pre,#samples{height:274px;overflow:auto;scrollbar-color:#394d64 transparent;margin:0;padding:14px 17px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#080e15;color:#a8decf;font:12px/1.7 var(--mono)}
+.pair{padding:12px;background:#0a131e;border-radius:8px;border:1px solid var(--line)}
+.pair+.pair{margin-top:12px}.pair code{display:block;overflow-wrap:anywhere;font:13px/1.6 var(--mono);margin:4px 0 8px}
+.pair code:last-child{color:#9ecbff;margin-bottom:0}
+footer{color:var(--muted);font-size:12px;padding:18px 1px}
+@media(max-width:1230px){
+ #telemetry{grid-template-columns:1fr .8fr 1.2fr .75fr .75fr;row-gap:18px}
+ #telemetry .stat:nth-child(6){grid-column:span 2;border:0}#disks{grid-column:span 3;display:flex;flex-wrap:wrap}
+ #pipeline{gap:10px}.stage{padding:12px 10px}.stage:not(:last-child):after{width:11px}
+ .chart{padding:13px 12px 8px}.hero{font-size:17px}.tools{gap:11px}
+}
+@media(max-width:1020px){
+ #pipeline{grid-template-columns:repeat(3,1fr)}.stage:nth-child(3):after{display:none}
+ .charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart:last-child{grid-column:1/-1}
+ .bottom{grid-template-columns:1fr}.tools{gap:16px}.sectionhead{align-items:flex-start}
+}
+@media(max-width:700px){
+ main{width:93%;padding-top:16px}header{gap:16px}h1 span{display:block;font-size:14px}h1 span i{display:none}
+ .tools{gap:12px;justify-content:space-between;width:100%}.tools>span{order:3;width:100%;font-size:12px}
+ #telemetry{grid-template-columns:1fr 1fr;padding:14px 0}
+ #telemetry .stat{border:0;grid-column:auto}#telemetry .stat:nth-child(3),#disks{grid-column:1/-1}
+ #pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}.stage:after{display:none}
+ .charts{grid-template-columns:1fr}.chart{padding:16px}.stage h3{margin-top:7px}
+ .sectionhead{flex-direction:column}.sectionhead .row,select{width:100%}#runInfo{gap:8px}
+}
+</style>
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+<symbol id="chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></symbol>
+<symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+<symbol id="bolt" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></symbol>
+<symbol id="thermo" viewBox="0 0 24 24"><path d="M9 13V5a3 3 0 0 1 6 0v8a5 5 0 1 1-6 0ZM12 9v9"/></symbol>
+<symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></symbol>
+<symbol id="track" viewBox="0 0 24 24"><circle cx="5" cy="6" r="3"/><circle cx="19" cy="18" r="3"/><path d="M8 6h9a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h9"/></symbol>
+<symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M10 10v10"/></symbol>
+<symbol id="hex" viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7Zm0 4L7 9m5 9-5-3m10-6v6"/></symbol>
+<symbol id="sync" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6m-5 5a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></symbol>
+</svg>
+<main>
+<header>
+ <div class="row brand">
+ <svg viewBox="0 0 44 44" fill="none" stroke="#42dfbf" stroke-width="2.4" stroke-linejoin="round" aria-hidden="true">
+ <path d="M19 4 4 13v18l15 9 15-9V13Z" fill="#103332"/><path d="m19 10-10 6v11m10 7 10-6M19 22l15-9 7-7M4 13l15 9v18"/>
+ <g fill="#42dfbf"><circle cx="19" cy="22" r="3"/><circle cx="40" cy="7" r="2.4"/><circle cx="4" cy="13" r="2"/><circle cx="19" cy="40" r="2"/></g>
+ </svg>
+ <h1>T2S-Text2Smiles <span><i>·</i> 实时训练看板</span></h1>
+ </div>
+ <div class="tools">
+ <span>更新时间 <time id="clock">—</time></span>
+ <label class="toggle"><input id="auto" type="checkbox" checked>自动刷新 · 15 秒</label>
+ <button id="refresh"><svg class="icon"><use href="#sync"/></svg>立即刷新</button>
+ </div>
+</header>
+<section class="panel" id="telemetry" aria-label="系统监控">
+ <div class="stat"><span class="pill" id="status">连接中</span><div id="gpu">Colab T4</div></div>
+ <div class="stat"><div class="label"><svg class="icon"><use href="#pulse"/></svg>GPU 利用率</div><div class="reading" id="util">—</div></div>
+ <div class="stat"><div class="label"><svg class="icon"><use href="#chip"/></svg>显存 (VRAM)</div><div class="reading" id="vram">—</div><div class="bar"><i id="memory"></i></div></div>
+ <div class="stat"><div class="label"><svg class="icon"><use href="#bolt"/></svg>功耗</div><div class="reading" id="power">—</div></div>
+ <div class="stat"><div class="label"><svg class="icon"><use href="#thermo"/></svg>温度</div><div class="reading" id="temp">—</div></div>
+ <div class="stat"><div class="label"><svg class="icon"><use href="#terminal"/></svg>tmux 会话</div><div id="tmux">—</div></div>
+ <div class="stat" id="disks"></div>
+</section>
+<div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
+<div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>训练阶段</h2><span class="sub" id="count"></span></div>
+<section id="pipeline"></section>
+<div class="sectionhead">
+ <div class="row"><h2 class="heading"><svg class="icon"><use href="#pulse"/></svg>训练曲线</h2>
+ <select id="run" aria-label="选择训练任务"></select></div><div id="runInfo"></div>
+</div>
+<section class="charts" id="charts"></section>
+<div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>阶段对比</h2><span class="sub">最终评估或最近一次验证 · 文本到分子的检索召回率</span></div>
+<div class="panel tableBox"><table><thead><tr><th>任务 / 评估范围</th><th>轮次</th><th>损失</th><th>精确重建率 (Exact Match)</th><th>指纹相似度 (Morgan FTS)</th><th>指纹相似度 (MACCS FTS)</th><th>有效率</th><th>R@1</th><th>R@5</th><th>R@10</th><th>μ 标准差</th><th>活跃维度</th></tr></thead><tbody id="rows"></tbody></table></div>
+<section class="bottom">
+ <article class="panel">
+ <div class="between"><h2 class="heading"><svg class="icon"><use href="#terminal"/></svg>远程终端日志</h2><label class="toggle"><input id="scroll" type="checkbox" checked>自动滚动</label></div>
+ <div id="logName">Colab</div><pre id="tail"></pre>
+ </article>
+ <article class="panel">
+ <div class="between"><h2 class="heading"><svg class="icon"><use href="#hex"/></svg>SMILES 重建示例</h2><span id="pairCount" class="sub"></span></div>
+ <div id="samples"></div>
+ </article>
+</section>
+<footer id="footer"></footer>
+</main>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const fixed = (v,n=4) => Number.isFinite(v) ? v.toFixed(n) : '—';
+const pct = v => Number.isFinite(v) ? (v*100).toFixed(2)+'%' : '—';
+const widthPct = v => Math.min(100,Math.max(0,v||0))+'%';
+const clock = stamp => stamp ? new Date(stamp).toLocaleTimeString('zh-CN', {hour12:false}) : '—';
+const pill = (label,cls) => `<span class="pill ${cls}"><i class="dot"></i>${esc(label)}</span>`;
+const empty = text => `<div class="empty"><svg class="icon"><use href="#pulse"/></svg>${esc(text)}</div>`;
+const stages = [
+ ['m0','M0','数据与防泄露',/^(m0|data)/i],
+ ['m1','M1-v1','化学空间基线',/^(m1|stage1|chem_vae)/i],
+ ['m1_v2','M1-v2','化学空间升级',/(m1|stage1|vae).*v2/i],
+ ['m2','M2','SciBERT 跨模态对齐',/m2|stage2|align/i],
+ ['m3a','M3A','MLP 直接映射基线',/m3a|stage3a|mlp/i],
+ ['m3b','M3B','魔改 DiT/SiT 潜流生成',/m3b|stage3b|flow/i]
+];
+const stageFor = name => stages.slice().reverse().find(s=>s[3].test(name))?.[0];
+const epoch = r => r?.epoch!=null ? (r.phase||'')+r.epoch : '—';
+let state, remote, live, runs, selected, manualChoice=false, refreshing=false;
+
+function telemetry(){
+ const c=state.colab,g=remote?.gpu, enabled=c.enabled;
+ $('clock').textContent=clock(state.updated_at);
+ $('status').className='pill '+(c.online?'ok online':enabled?'warn':'');
+ const busy=c.error?.includes('429');
+ $('status').innerHTML='<i class="dot"></i>'+(c.online?'Colab 已连接':!enabled?'SSH 已停用':busy?'SSH 占用中':c.error?'重连中':'连接中');
+ $('gpu').textContent=g?.name||'暂无 GPU 信息';
+ $('util').textContent=g ? fixed(g.util_pct,0)+'%' : '—';
+ $('power').textContent=g ? fixed(g.power_w,1)+' W' : '—';
+ $('temp').textContent=g ? fixed(g.temperature_c,0)+' °C' : '—';
+ $('vram').innerHTML=g ? `${fixed(g.memory_used_mib,0)} <span class="unit">/ ${fixed(g.memory_total_mib,0)} MiB</span>` : '—';
+ $('memory').style.width=widthPct(100*g?.memory_used_mib/g?.memory_total_mib);
+ $('tmux').textContent=remote?.tmux?.join('、')||(remote?'暂无会话':'—');
+ $('disks').innerHTML=Object.entries(state.disks).map(([d,v])=>pill(
+   (d==='C:'?'C 盘剩余':d==='E:'?'E 盘剩余':d+' 剩余')+' '+fixed(v.free_gb,1)+' GB',v.status)).join('');
+ const warnings=state.local.errors.map(e=>'本地数据读取失败：'+e.split(': ')[0]);
+ if(busy) warnings.unshift('Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据');
+ else if(c.error) warnings.unshift((c.error.includes('timed out')?'Colab SSH 连接超时':'Colab SSH 连接失败')+'，重连中');
+ if(c.snapshot_at) warnings.push('本地快照时间：'+new Date(c.snapshot_at).toLocaleString('zh-CN'));
+ else if(c.error&&remote) warnings.push('正在显示缓存数据');
+ $('notice').textContent=warnings.join(' • ');
+ $('footer').textContent=enabled ? (c.last_ok_at?'上次成功获取 SSH 数据：'+new Date(c.last_ok_at).toLocaleString('zh-CN'):'等待 Colab SSH 数据') : '仅显示本地数据 · SSH 已停用';
+}
+
+const stageLabels={pending:'未开始',completed:'已完成',running:'训练中',stale:'缓存',snapshot:'快照'};
+function pipeline(){
+ let done=0;
+ $('pipeline').innerHTML=stages.map(([key,id,name])=>{
+   const local=runs[key], data=state.local.m0;
+   const match=live && stageFor(live.name)===key;
+   const run=match?live:local, m=run?.summary||{}, p=run?.progress;
+   let status='Pending',kpi='等待训练';
+   if(key==='m0' && data){
+     const n=data.manifest?.['train_no_leak.jsonl']?.rows??data.splits?.train?.clean??data.train_count;
+     status='Completed'; kpi=n!=null?n.toLocaleString()+' 条训练样本':'数据已就绪';
+   } else if(run){
+     if(match && live.running) status=state.colab.online?'Running':state.colab.snapshot_at?'Snapshot':'Stale';
+     else if(local?.complete||run.scope) status='Completed';
+     else status='Snapshot';
+     if(p||status==='Running') kpi='轮次 '+epoch(p||run.latest)+(p?' · '+fixed(p.batch*100/p.total_batches,0)+'%':'');
+     else if(m.exact_match!=null) kpi=pct(m.exact_match)+' 精确重建率';
+     else if(m['t2m_r@1']!=null) kpi=pct(m['t2m_r@1'])+' R@1';
+     else if(m.flow_loss!=null||m.loss!=null) kpi=fixed(m.flow_loss??m.loss)+' 损失';
+     else kpi='轮次 '+epoch(run.latest);
+   }
+   if(status==='Completed')done++;
+   const cls=status.toLowerCase();
+   return `<article class="stage ${cls}"><div class="between"><b>${id}</b>${pill(stageLabels[cls],cls)}</div><h3>${name}</h3><p>${esc(kpi)}</p></article>`;
+ }).join('');
+ $('count').textContent='已完成 '+done+' / '+stages.length+' 个阶段';
+}
+
+function comparison(){
+ const entries=Object.entries(runs).map(([name,r])=>[name,r,false]);
+ if(live?.name||live?.history.length) entries.push([live.name||'未命名任务',live,true]);
+ $('rows').innerHTML=entries.map(([name,r,isLive])=>{
+   const s=r.summary, label=isLive?(state.colab.online?'Colab':state.colab.snapshot_at?'本地快照':'缓存')+' · ':'';
+   const scope=({test:'测试集',val_all:'完整验证集',val_len256:'验证集（长度 ≤ 256）',validation:'验证集',val:'验证集'})[r.scope]||r.scope||(s.eval_epoch!=null?'评估轮次 '+(s.eval_phase||'')+s.eval_epoch:'');
+   const values=[epoch(r.latest),fixed(s.loss??s.flow_loss),pct(s.exact_match),fixed(s.morgan_fts),fixed(s.maccs_fts),
+                 pct(s.validity),...[1,5,10].map(k=>pct(s['t2m_r@'+k])),fixed(s.mu_std),s.active_dims??'—'];
+   return `<tr class="${isLive?'active':''}"><td>${esc(label+name)}<span class="sub">${esc(scope)}</span></td>${values.map(v=>'<td>'+esc(v)+'</td>').join('')}</tr>`;
+ }).join('')||'<tr><td colspan="12">暂无指标</td></tr>';
+}
+
+function molecules(run){
+ const pairs=run?.samples||[];
+ $('pairCount').textContent=pairs.length+' 对样本';
+ $('samples').innerHTML=pairs.map(pair=>{
+   const ref=pair.ref??pair.reference??pair.target??pair.ref_smiles;
+   const pred=pair.pred??pair.predicted??pair.prediction??pair.pred_smiles;
+   const sim=pair.similarity??pair.morgan_fts??pair.tanimoto;
+   const exact=pair.exact_match??pair.exact??(ref!=null&&pred!=null&&ref===pred);
+   function line(title,value,len){
+     const tokens=len!=null?len+' 个词元':value!=null?String(value).length+' 个字符':'—';
+     return `<small>${title} · ${esc(tokens)}</small><code>${esc(value||'—')}</code>`;
+   }
+   return `<div class="pair">${pill(exact?'完全匹配':'不匹配',exact?'ok':'warn')}
+     ${sim!=null?'<small>相似度 '+fixed(sim)+'</small>':''}
+     <br>${line('参考值',ref,pair.ref_len??pair.reference_length)}${line('预测值',pred,pair.pred_len??pair.pred_length)}</div>`;
+ }).join('')||empty('此任务暂无 SMILES 对照样本');
+}
+
+const colors=['#43dfbf','#73aaff','#ffb36b','#bc99ff'];
+const groups=[
+ ['损失曲线',[['loss','总损失',0],['recon_loss','重建损失',1],['inv_loss','不变性损失',2],['flow_loss','流匹配损失',3]]],
+ ['质量指标',[['exact_match','精确重建率',1],['morgan_fts','Morgan 指纹相似度',0],['validity','有效率',3],
+                     ['t2m_r@1','R@1',1],['t2m_r@5','R@5',0],['t2m_r@10','R@10',3]]],
+ ['潜空间与优化状态',[['mu_std','μ 标准差',3],['kl_raw','原始 KL',2],['active_dims','活跃维度',0],['lr','学习率',1]]]
+];
+function fmt(key,value,quality){
+ if(quality)return pct(value);
+ if(key==='lr')return value.toExponential(2);
+ return fixed(value,key==='active_dims'?0:4);
+}
+
+function drawChart(card,group,rows,index){
+ const [title,fields]=group, quality=index===1, health=index===2;
+ const series=fields.map(([key,label,c])=>{
+   const points=[];
+   rows.forEach((r,i)=>{if(Number.isFinite(r[key]))points.push({i,v:r[key]})});
+   return {key,label,color:colors[c],points};
+ }).filter(s=>s.points.length);
+ card.innerHTML=`<div class="between"><h3>${title}</h3></div><div class="legend"></div><div class="plot"></div>`;
+ const plot=card.lastElementChild;
+ if(!series.length){
+   plot.innerHTML=empty(['等待损失记录','等待验证结果','暂无潜空间或优化指标'][index]);
+   return;
+ }
+ const first=series[0];
+ if(!health)card.firstElementChild.insertAdjacentHTML('beforeend',`<span class="hero" style="color:${first.color}">${fmt(first.key,first.points.at(-1).v,quality)}</span>`);
+ card.children[1].innerHTML=health?'各指标独立刻度 · 右侧为最新值':series.map(s=>`<span><i class="swatch" style="background:${s.color}"></i>${s.label}</span>`).join('');
+ const W=plot.clientWidth,H=plot.clientHeight,left=health?80:46,right=W-(health?78:10),top=14,base=H-28;
+ const x=i=>rows.length===1?(left+right)/2:left+(right-left)*i/(rows.length-1);
+ const label=i=>rows[i].epoch!=null?epoch(rows[i]):''+(rows[i].global_step??rows[i].step??i+1);
+ const text=(a,b,t,anchor='end',cls='')=>`<text x="${a}" y="${b}" text-anchor="${anchor}" class="${cls}">${esc(t)}</text>`;
+ const line=(a,b,c,d)=>`<path d="M${a},${b} L${c},${d}" stroke="#2a394a" stroke-dasharray="3 4"/>`;
+ const range=points=>points.reduce(([lo,hi],p)=>[Math.min(lo,p.v),Math.max(hi,p.v)],[Infinity,-Infinity]);
+ const [min,max]=range(series.flatMap(s=>s.points));
+ const lo=Math.min(0,min),hi=quality?Math.max(1,max):max>lo?max*1.06:lo+1;
+ let svg='';
+ if(!health)for(let j=0;j<=4;j++){
+   const y=top+(base-top)*j/4, value=hi-(hi-lo)*j/4;
+   const tick=quality?Math.round(value*100)+'%':value===0?'0':Number(value.toPrecision(3));
+   svg+=line(left,y,right,y)+text(left-8,y+4,tick);
+ }
+ const ticks=Math.min(rows.length,Math.max(2,Math.floor((right-left)/55)+1));
+ for(let j=0;j<ticks;j++){
+   const i=Math.round(j*(rows.length-1)/Math.max(1,ticks-1));
+   svg+=text(x(i),H-5,label(i),j===ticks-1?'end':j===0?'start':'middle');
+ }
+ rows.forEach((r,i)=>{
+   if(i&&r.phase&&r.phase!==rows[i-1].phase)svg+=line(x(i-.5),top,x(i-.5),base);
+ });
+ const hit=new Map();
+ series.forEach(({key,label,color,points},j)=>{
+   let low=lo,high=hi,start=top,end=base;
+   if(health){
+     [low,high]=range(points);
+     const h=(base-top)/series.length;
+     start=top+j*h+6; end=start+h-13;
+     svg+=text(0,(start+end)/2+4,label,'start')+text(W,(start+end)/2+4,fmt(key,points.at(-1).v,false),'end','value');
+     if(j)svg+=line(0,start-7,W,start-7);
+   }
+   const y=v=>high===low?(start+end)/2:end-(v-low)/(high-low)*(end-start);
+   const coords=points.map(({i,v})=>{
+     if(!hit.has(i))hit.set(i,[]);
+     hit.get(i).push({label,color,val:fmt(key,v,quality),cy:y(v)});
+     return x(i)+','+y(v);
+   });
+   const path='M'+coords.join(' L'),last=coords.at(-1).split(',');
+   if(j===0&&!health)svg+=`<defs><linearGradient id="fill${index}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".2"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+     <path d="${path} V${base} H${x(points[0].i)} Z" fill="url(#fill${index})"/>`;
+   svg+=`<path d="${path}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="3.4" fill="${color}" stroke="#111b28"/>`;
+ });
+ plot.innerHTML=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${title}">${svg}<g></g></svg><div class="tip" hidden></div>`;
+ const cursor=plot.querySelector('g'),tip=plot.lastElementChild,indices=[...hit.keys()];
+ plot.onpointermove=e=>{
+   const px=e.clientX-plot.getBoundingClientRect().left;
+   const i=indices.reduce((a,b)=>Math.abs(x(a)-px)<Math.abs(x(b)-px)?a:b);
+   const data=hit.get(i);
+   cursor.innerHTML=`<path d="M${x(i)} ${top}V${base}" stroke="#abc0d7" stroke-dasharray="3 3"/>`+
+     data.map(p=>`<circle cx="${x(i)}" cy="${p.cy}" r="4" stroke="#101924" fill="${p.color}"/>`).join('');
+   tip.innerHTML=`<strong>${rows[i].epoch!=null?'轮次 ':'步数 '}${esc(label(i))}</strong>`+
+     data.map(p=>`<div class="between" style="color:${p.color}">${p.label}<b>${p.val}</b></div>`).join('');
+   tip.hidden=false;
+   tip.style.left=Math.max(0,x(i)+tip.offsetWidth+12>W?x(i)-tip.offsetWidth-10:x(i)+10)+'px';
+ };
+ plot.onpointerleave=()=>{cursor.innerHTML='';tip.hidden=true};
+}
+
+function charts(){
+ $('charts').replaceChildren(...groups.map(()=>{const el=document.createElement('article');el.className='panel chart';return el}));
+ groups.forEach((group,i)=>drawChart($('charts').children[i],group,selected?.history||[],i));
+}
+function selectRun(){
+ selected=$('run').value===':live'?live:runs[$('run').value];
+ const r=selected, p=r?.progress, row=p||r?.latest, info=[];
+ if(row?.phase)info.push('阶段 <b>'+esc(row.phase)+'</b>');
+ if(row?.epoch!=null)info.push('轮次 <b>'+esc(row.epoch)+(r.planned_epochs?' / '+esc(r.planned_epochs):'')+'</b>');
+ if(p){
+   info.push(`批次 <b>${esc(p.batch)} / ${esc(p.total_batches)}</b><div class="bar"><i style="width:${widthPct(p.batch/p.total_batches*100)}"></i></div>`);
+   if(p.loss!=null)info.push('损失 <b>'+fixed(p.loss)+'</b>');
+ } else if(row?.global_step!=null) info.push('步数 <b>'+esc(row.global_step)+'</b>');
+ if(r?.best_epoch)info.push('最佳轮次 <b>'+esc(r.best_epoch)+'</b>');
+ $('runInfo').innerHTML=info.join('');
+ charts();molecules(r);
+}
+function render(snapshot){
+ state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs=state.local.runs;
+ telemetry();pipeline();comparison();
+ const selector=$('run'), prev=selector.value, names=Object.keys(runs);
+ const options=names.map(name=>new Option('本地 · '+name,name));
+ if(state.colab.enabled||live)options.unshift(new Option((state.colab.snapshot_at?'Colab 本地快照':'Colab 实时任务')+(live?.name?' · '+live.name:''),':live'));
+ selector.replaceChildren(...options);
+ if(manualChoice && options.some(o=>o.value===prev))selector.value=prev;
+ else if(!live?.running&&!live?.history.length&&names.length)selector.value=names.at(-1);
+ selectRun();
+ $('logName').textContent=remote?.active_log||'暂无远程日志';
+ const log=$('tail'),pos=log.scrollTop;
+ log.textContent=remote?.tail?.join('\n')||(state.colab.enabled?'等待日志输出…':'本地模式 · SSH 已停用');
+ log.scrollTop=$('scroll').checked?log.scrollHeight:pos;
+}
+async function update(trigger=false){
+ if(refreshing)return;
+ refreshing=true;
+ const button=$('refresh');
+ button.disabled=true;
+ try{
+   const old=state?.revision??-1;
+   if(trigger && !(await fetch('/api/refresh',{method:'POST'})).ok)throw Error('刷新失败');
+   for(let i=0;i<25;i++){
+     const res=await fetch('/api/state',{cache:'no-store'});
+     if(!res.ok)throw Error('HTTP '+res.status);
+     const data=await res.json();
+     if(!state||data.revision!==state.revision||(!Object.keys(state.disks).length&&Object.keys(data.disks).length))render(data);
+     $('network').textContent='';
+     if(data.revision>0&&(!trigger||data.revision!==old))break;
+     await new Promise(resolve=>setTimeout(resolve,1000));
+   }
+ }catch(error){
+   $('network').textContent='看板暂时不可用，当前数据可能已过期。'+(/^HTTP |^刷新失败/.test(error.message)?error.message:'请检查本地服务。');
+ }finally{
+   button.disabled=false;refreshing=false;
+ }
+}
+$('run').onchange=()=>{manualChoice=true;selectRun()};
+$('scroll').onchange=()=>{if($('scroll').checked)$('tail').scrollTop=$('tail').scrollHeight};
+$('refresh').onclick=()=>update(true);
+$('auto').onchange=()=>{if($('auto').checked)update()};
+let resizeTimer;
+window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(charts,100)});
+setInterval(()=>{if($('auto').checked)update()},15000);
+update();
+</script>
+</body>
+</html>

@@ -1,0 +1,245 @@
+"""Dashboard checks: synthetic logs, local-only artifacts and loopback HTTP."""
+
+from http.client import HTTPConnection
+import json
+import os
+import subprocess
+import threading
+import time
+
+from scripts import dashboard_server as dash
+
+
+def test_two_phase_progress():
+    rows = [
+        "Phase A: 8 epochs, 200 samples",
+        "epoch=1 batch=100/100 loss=0.31 grad=1.65 elapsed=23.2s",
+        '{"phase":"A","epoch":1,"loss":0.31,"planned_epochs":1,"global_step":100}',
+        "Phase B: 60 epochs, 26015 samples",
+        '{"epoch":1,"recon_loss":0.17,"kl_raw":2,"inv_loss":0.01,"lr":1e-4,'
+        '"val_exact_512":0.42,"val_valid_512":1,"val_morgan_512":0.78,'
+        '"mu_std":0.4,"active_dims":510}',
+        '{"epoch":2,"loss":0.15}',
+        "epoch=3 batch=120/1600 loss=0.14 grad=3.5e-2 elapsed=12.1s",
+        '{"epoch":3,',
+    ]
+    run = dash.parse_log("\r\n".join(rows))
+    assert [r["phase"] for r in run["history"]] == ["A", "B", "B"]
+    assert run["latest"]["epoch"] == 2 and run["planned_epochs"] == 60
+    assert run["summary"]["exact_match"] == .42
+    assert run["summary"]["eval_phase"] == "B"
+    assert run["summary"]["morgan_fts"] == .78
+    assert run["summary"]["active_dims"] == 510
+    assert run["progress"] == dict(phase="B", epoch=3, batch=120, total_batches=1600,
+                                   loss=.14, grad=.035, elapsed=12.1)
+    assert dash.parse_log(rows + ['{"epoch":3,"loss":0.13}'])["progress"] is None
+
+
+def test_alignment_and_flow():
+    align = dash.parse_log('{"epoch":2,"t2m_r@1":0.3,"t2m_r@5":0.5,"t2m_r@10":0.6}')
+    assert [align["summary"][f"t2m_r@{k}"] for k in (1, 5, 10)] == [.3, .5, .6]
+    flow = dash.parse_log('{"global_step":84,"flow_loss":0.18,"loss":NaN}\n'
+                          '{"samples":[{"ref":"CO","pred":"OC"}],"morgan_fts":0.8}')
+    assert flow["latest"]["flow_loss"] == .18
+    assert flow["latest"]["loss"] is None
+    assert flow["summary"]["morgan_fts"] == .8
+    assert flow["samples"][0]["pred"] == "OC"
+    json.dumps(flow, allow_nan=False)
+
+
+def test_artifacts(tmp_path):
+    def save(rel, value):
+        path = tmp_path / rel
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    save("m0/data_stats.json", {"splits": {"train": {"clean": 42}}})
+    save("m1/metrics.json", {
+        "history": [{"epoch": 1, "val_exact_512": .5}],
+        "val_all": {"exact_match": .4, "maccs_fts": .78, "validity": .94},
+        "val_len256": {"exact_match": .45},
+        "failures": [{"ref": "CC", "pred": "C", "ref_len": 2}],
+    })
+    save("m1_v2/v1_diag.json", {"latent": {"mu_std": .45, "active_dims": 83}})
+    save("new_model/metrics.json", {"retrieval": {"R@1": .12}})
+    data = dash.load_artifacts(tmp_path)
+    assert data["m0"]["splits"]["train"]["clean"] == 42
+    assert not data["errors"]
+    assert set(data["runs"]) == {"m1", "new_model"}
+    m1 = data["runs"]["m1"]
+    assert m1["scope"] == "val_all" and m1["summary"]["exact_match"] == .4
+    assert m1["history"][0]["exact_match"] == .5
+    assert m1["summary"]["active_dims"] == 83 and m1["samples"][0]["ref_len"] == 2
+    assert data["runs"]["new_model"]["summary"]["t2m_r@1"] == .12
+    (tmp_path / "m1_v2/metrics.json").write_text("{", encoding="utf-8")
+    data = dash.load_artifacts(tmp_path)
+    assert "m1" in data["runs"] and "m1_v2" in data["errors"][0]
+
+
+def test_remote_single_command_and_stale_recovery(tmp_path, monkeypatch):
+    output = """__GPU__
+Tesla T4, 97, 5912, 15360, 70, 63.4
+__TMUX__
+stage1_vae_v2: 1 windows
+__LOGS__
+1780000000 541 /content/t2s_work/logs/stage1_vae_v2.log
+__ACTIVE__
+/content/t2s_work/logs/stage1_vae_v2.log
+__ROWS__
+Phase B: 60 epochs, 26015 samples
+{"epoch":6,"loss":0.16}
+__TAIL__
+{"epoch":6,"loss":0.16}
+epoch=7 batch=120/1600 loss=0.14
+__CHECKPOINTS__
+-rw-r--r-- 1 root root 100M latest.pt
+"""
+    calls = []
+
+    def ssh(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if len(calls) == 2:
+            raise subprocess.TimeoutExpired(cmd, 20)
+        if len(calls) == 3:
+            return subprocess.CompletedProcess(cmd, 255, stderr=(
+                "[colab] Already-active SSH session (HTTP 429): another client\n"
+                "kex_exchange_identification: Connection closed by remote host\n"))
+        return subprocess.CompletedProcess(cmd, 0, stdout=output.replace("\n", "\r\n"))
+
+    monkeypatch.setattr(dash.subprocess, "run", ssh)
+    t = dash.Telemetry(tmp_path)
+    t.refresh()
+    first = t.snapshot()["colab"]
+    assert first["online"] and first["last_ok_at"]
+    assert len(calls) == 1 and calls[0][1]["timeout"] == 20
+    assert calls[0][0][:-1] == ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes",
+                                "-o", "ConnectTimeout=10", "colab"]
+    data = first["last_ok_data"]
+    assert data["gpu"]["util_pct"] == 97 and data["logs"][0]["size"] == 541
+    assert data["run"]["running"] and len(data["run"]["history"]) == 1
+    assert data["run"]["progress"]["phase"] == "B"
+    t.refresh()
+    stale = t.snapshot()["colab"]
+    assert not stale["online"] and "timed out" in stale["error"]
+    assert stale["last_ok_data"] == data and stale["last_ok_at"] == first["last_ok_at"]
+    t.refresh()
+    busy = t.snapshot()["colab"]
+    assert "429" in busy["error"] and not busy["online"] and busy["last_ok_data"] == data
+    t.refresh()
+    assert t.snapshot()["colab"]["online"] and not t.snapshot()["colab"]["error"]
+
+
+def test_snapshot_during_busy_ssh(tmp_path, monkeypatch):
+    path = tmp_path / "live_colab.json"
+    base = dict(gpu={"name": "T4", "util_pct": 70}, tmux=[], tail=[],
+                run=dict(dash.parse_log('{"epoch":1,"loss":1}'), name="stage1_vae_v2"))
+    monkeypatch.setattr(dash, "fetch_remote", lambda: base)
+    t = dash.Telemetry(tmp_path)
+    snap = dict(gpu={"util_pct": 98}, tmux=["stage1_vae_v2"],
+                log="Phase B: 60 epochs\nepoch=3 batch=10/100 loss=0.1",
+                history=[{"phase": "B", "epoch": 2, "val_exact_512": .65}])
+    path.write_text(json.dumps(snap), encoding="utf-8")
+    os.utime(path, (100, 100))
+    t.refresh()
+    first = t.snapshot()["colab"]
+    assert not first["snapshot_at"] and first["last_ok_data"]["gpu"]["util_pct"] == 70
+
+    def busy():
+        raise RuntimeError("HTTP 429")
+
+    monkeypatch.setattr(dash, "fetch_remote", busy)
+    t.refresh()
+    c = t.snapshot()["colab"]
+    assert not c["online"] and c["snapshot_at"] and c["last_ok_at"] == first["last_ok_at"]
+    merged = c["last_ok_data"]
+    assert merged["gpu"] == {"name": "T4", "util_pct": 98}
+    assert merged["run"]["running"] and merged["run"]["progress"]["phase"] == "B"
+    assert merged["run"]["summary"]["exact_match"] == .65
+    assert merged["tail"] == snap["log"].splitlines()
+    assert first["last_ok_data"]["run"]["latest"]["epoch"] == 1
+    path.write_text("{", encoding="utf-8")
+    t.refresh()
+    assert t.snapshot()["colab"]["last_ok_data"] == merged
+    assert "live_colab.json" in t.snapshot()["local"]["errors"]
+    path.unlink()
+    monkeypatch.setattr(dash, "fetch_remote", lambda: base)
+    t.refresh()
+    assert t.snapshot()["colab"]["online"] and not t.snapshot()["colab"]["snapshot_at"]
+
+
+def test_rolling_snapshot_tail():
+    line = '{"phase":"B","epoch":3,"loss":0.25}'
+    first = dash.merge_snapshot(None, dict(tmux=["stage1_vae_v2"], tail=[line]))
+    second = dash.merge_snapshot(first, dict(tail=[line, '{"epoch":4,"loss":0.2}']))
+    assert second["run"]["name"] == "stage1_vae_v2"
+    assert [r["epoch"] for r in second["run"]["history"]] == [3, 4]
+    assert second["run"]["latest"]["phase"] == "B"
+
+
+def test_newer_nested_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(dash, "fetch_remote", lambda: dict(gpu={"name": "T4"}))
+    t = dash.Telemetry(tmp_path)
+    t.refresh()
+    path = tmp_path / "live_colab.json"
+    path.write_text(json.dumps(dict(active_log="/logs/stage1_vae_v2.log",
+                                    run={"history": [{"epoch": 5, "loss": .3}]})), encoding="utf-8")
+    stamp = time.time() + 5
+    os.utime(path, (stamp, stamp))
+    t.refresh()
+    c = t.snapshot()["colab"]
+    assert c["online"] and c["snapshot_at"]
+    assert c["last_ok_data"]["run"]["name"] == "stage1_vae_v2"
+    assert c["last_ok_data"]["run"]["latest"]["loss"] == .3
+
+
+def test_offline_http(tmp_path, monkeypatch):
+    def no_ssh():
+        raise AssertionError("offline mode must not use SSH")
+
+    monkeypatch.setattr(dash, "fetch_remote", no_ssh)
+    t = dash.Telemetry(tmp_path, interval=300, remote=False)
+    with dash.DashboardServer(("127.0.0.1", 0), t) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request(path, method="GET"):
+            conn = HTTPConnection(*server.server_address, timeout=3)
+            try:
+                conn.request(method, path)
+                res = conn.getresponse()
+                assert res.status == 200
+                body = res.read().decode()
+                if path == "/":
+                    assert res.getheader("Content-Type") == "text/html; charset=utf-8"
+                    return body
+                assert res.getheader("Content-Type") == "application/json"
+                return json.loads(body)
+            finally:
+                conn.close()
+
+        try:
+            html = request("/")
+            assert '<html lang="zh-CN">' in html and '<meta charset="utf-8">' in html
+            for label in ("T2S-Text2Smiles · 实时训练看板", "立即刷新", "数据与防泄露",
+                          "化学空间基线", "化学空间升级", "SciBERT 跨模态对齐",
+                          "MLP 直接映射基线", "魔改 DiT/SiT 潜流生成", "远程终端日志",
+                          "精确重建率 (Exact Match)", "指纹相似度 (Morgan FTS)",
+                          "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
+                          "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
+                assert label in html
+            assert "https://" not in html and "<script src" not in html
+            assert request("/health") == {"status": "ok"}
+            state = request("/api/state")
+            assert not state["colab"]["enabled"] and not state["colab"]["error"]
+            rev = state["revision"]
+            assert request("/api/refresh", "POST") == {"triggered": True}
+            deadline = time.monotonic() + 3
+            while t.snapshot()["revision"] <= rev and time.monotonic() < deadline:
+                time.sleep(.01)
+            refreshed = request("/api/state")
+            assert refreshed["revision"] > rev and refreshed["colab"]["error"] is None
+            assert set(refreshed["disks"]) == {"C:", "E:"}
+        finally:
+            server.shutdown()
+            thread.join()
+    assert not t.thread.is_alive()
