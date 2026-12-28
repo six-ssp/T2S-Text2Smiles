@@ -50,12 +50,12 @@ flowchart LR
 
 ### Stage 2: Chemical ↔ SciBERT Contrastive Alignment (`src/t2s/models/alignment.py`)
 
-- **Text Encoder**: `allenai/scibert_scivocab_uncased` (110M, 768-dim). Default: freeze layers 0–7, fine-tune top 4 layers + pooler (low VRAM, fast adaptation without overfitting ChEBI-20).
+- **Text Encoder**: `allenai/scibert_scivocab_uncased` (768-dim). Freeze embeddings and layers 0–3; fine-tune layers 4–11 and pooler. Sum masked mean and pooler output before projection. Use at most 224 WordPieces including special tokens.
 - **Chemical Representation**: Frozen Stage-1 posterior mean $\mu_{\text{mol}} \in \mathbb{R}^{32 \times 24}$ flattened to 768-d, passed through a 2-layer residual MLP projector to L2-normalized $e_{\text{mol}} \in \mathbb{R}^{256}$.
 - **Objective**: Symmetric InfoNCE (CLIP loss) with learnable logit scale $\exp(\alpha)$ clamped to $\le 100$.
 - **Outputs**:
-  1. Verified cross-modal retrieval metrics (`Recall@1`, `Recall@5`, `Recall@10`) on ChEBI-20 val/test.
-  2. Offline FP16 latent cache (`z_mol`, `e_mol`, `e_text`, pooled/downsampled SciBERT token features) saved to `$WORK_ROOT/latent_cache` on Colab so Stage 3 runs without SciBERT/VAE in VRAM.
+  1. Bidirectional retrieval metrics on full eligible validation and fixed 64-way batches; test is reserved for M3.
+  2. Offline FP16 shards (`z_norm`, `e_mol`, `e_text`, first 160 SciBERT states and boolean padding mask) in `$WORK_ROOT/latent_cache`. Fit each of the 768 means and population standard deviations on canonical eligible train_no_leak only. All M2/M3 projectors and priors use standardized coordinates. Undo this transformation only at the VAE decoder.
 
 ### Stage 3A: Direct Alignment-to-Chemical MLP Baseline (`DirectMLPProjector`)
 
@@ -83,6 +83,6 @@ flowchart LR
 | Stage | GPU Models Loaded | Precision | Batch Size (eff.) | Est. VRAM on T4 |
 | :--- | :--- | :--- | :--- | :--- |
 | Stage 1: ChemVAE | 6L Enc + 2 latent blocks + 6L Dec (~30M) | FP16 AMP | A: 96, B: 64 | see peak_vram_mb in metrics.json |
-| Stage 2: SciBERT Align | SciBERT (top 4L) + Projectors | FP16 AMP | 64 (accum 2 → 128) | ~6–9 GB |
+| Stage 2: SciBERT Align | SciBERT (top 8L) + Projectors | FP16 AMP | 128, no accumulation | see peak_vram_mb |
 | Stage 3A: MLP Baseline | MLP (~2M, cached latents) | FP16 AMP | 256 | < 1 GB |
 | Stage 3B: Flow Prior | 6L Flow Transformer (~25M, cached) | FP16 AMP | 64–128 | ~2–4 GB |

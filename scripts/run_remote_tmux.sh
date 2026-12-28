@@ -8,6 +8,7 @@ fi
 COLAB_SSH="${COLAB_SSH:-colab}"
 remote="${COLAB_REMOTE_DIR:-/content/T2S-Text2Smiles}"
 ssh_cmd=(ssh -o ServerAliveInterval=30)
+if [[ -n ${T2S_SSH_SOCKET:-} ]]; then ssh_cmd+=(-S "$T2S_SSH_SOCKET"); fi
 if [[ -n ${COLAB_SSH_PORT:-} ]]; then ssh_cmd+=(-p "$COLAB_SSH_PORT"); fi
 # SSH joins arguments into a single string; quote before crossing the shell boundary.
 printf -v launch 'bash -s -- %q %q %q %q' "$remote" "${WORK_ROOT:-}" "$1" "$2"

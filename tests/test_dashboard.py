@@ -10,6 +10,32 @@ import time
 from scripts import dashboard_server as dash
 
 
+def test_short_snapshot(tmp_path, monkeypatch):
+    output = """__GPU__
+Tesla T4, 91, 6123, 15360, 78, 61
+__TMUX__
+stage2_align: 1 windows
+__LOGS__
+__ACTIVE__
+/content/t2s_work/logs/stage2_align.log
+__ROWS__
+{"epoch":1,"m2t_r@5":0.4,"t2m_r@10":0.6}
+__TAIL__
+epoch=2 batch=1/203 loss=1.5
+__CHECKPOINTS__
+"""
+    def command(cmd, **kwargs):
+        assert "flock" in cmd and "4.5" in cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout=output)
+
+    monkeypatch.setattr(dash.subprocess, "run", command)
+    dash.Telemetry(tmp_path, write_snapshot=True).refresh()
+    snap = dash.decode((tmp_path / "live_colab.json").read_bytes())
+    assert snap["run"]["progress"]["batch"] == 1
+    assert snap["run"]["summary"]["m2t_r@5"] == .4
+    assert not (tmp_path / "live_colab.json.tmp").exists()
+
+
 def test_two_phase_progress():
     rows = [
         "Phase A: 8 epochs, 200 samples",

@@ -6,6 +6,7 @@ remote="${COLAB_REMOTE_DIR:-/content/T2S-Text2Smiles}"
 dest=/mnt/e/t2s_artifacts
 mountpoint -q /mnt/e || { echo "E: not mounted" >&2; exit 1; }
 ssh_cmd=(ssh -o ServerAliveInterval=30)
+if [[ -n ${T2S_SSH_SOCKET:-} ]]; then ssh_cmd+=(-S "$T2S_SSH_SOCKET"); fi
 if [[ -n ${COLAB_SSH_PORT:-} ]]; then ssh_cmd+=(-p "$COLAB_SSH_PORT"); fi
 if [[ -z ${WORK_ROOT:-} ]]; then
   WORK_ROOT=$("${ssh_cmd[@]}" "$COLAB_SSH" "cd '$remote' && source scripts/colab_env.sh && echo \"\$WORK_ROOT\"")
@@ -20,6 +21,42 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m2 || ${2:-} == m1_v2_a ]]; then
+      if [[ $2 == m2 ]]; then
+        target="$dest/m2"
+        files=(runs/stage2_align/metrics.json checkpoints/stage2_align/best.pt latent_cache/latent_stats.pt)
+      else
+        target="$dest/m1_v2"
+        files=(runs/stage1_vae_v2/best_a_metrics.json checkpoints/stage1_vae_v2/best_a.pt)
+      fi
+      mkdir -p "$target"
+      sources=()
+      for file in "${files[@]}"; do sources+=("$COLAB_SSH:$WORK_ROOT/$file"); done
+      rsync -av --partial-dir=.partial --max-size=550m -e "${ssh_cmd[*]}" "${sources[@]}" "$target/"
+      cd "$target"
+      python3 - "$2" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+def verify(name, expected):
+    h = hashlib.sha256()
+    with Path(name).open("rb") as f:
+        for block in iter(lambda: f.read(1024**2), b""):
+            h.update(block)
+    if h.hexdigest() != expected:
+        raise SystemExit(f"{name}: SHA256 mismatch")
+    print("Verified", name, expected)
+
+if sys.argv[1] == "m2":
+    report = json.loads(Path("metrics.json").read_text())
+    verify("best.pt", report["best_sha256"])
+    verify("latent_stats.pt", report["cache"]["stats_sha256"])
+else:
+    report = json.loads(Path("best_a_metrics.json").read_text())
+    verify("best_a.pt", report["best_sha256"])
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m1 || ${2:-} == m1_v2 ]]; then
       target="$dest/$2"
       mkdir -p "$target"

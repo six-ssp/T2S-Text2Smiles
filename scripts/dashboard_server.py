@@ -53,6 +53,7 @@ ALIASES = {
     "validity": ("val_valid_512", "val_valid", "valid"),
     **{f"t2m_r@{k}": (f"r@{k}", f"recall@{k}", f"t2m_r{k}", f"val_t2m_r@{k}")
        for k in (1, 5, 10)},
+    **{f"m2t_r@{k}": () for k in (1, 5, 10)},
     **{key: () for key in ("loss", "recon_loss", "inv_loss", "flow_loss", "kl_raw",
                            "mu_std", "active_dims", "lr", "global_step", "epoch")}
 }
@@ -224,10 +225,17 @@ def parse_remote(output):
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
-def fetch_remote():
+def fetch_remote(snapshot=False):
     cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
            "colab", REMOTE]
+    if snapshot:
+        cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
+                    "timeout", "-k", "0.3", "4.5"]
     proc = subprocess.run(cmd, capture_output=True, timeout=20, encoding="utf-8", errors="replace")
+    if snapshot and proc.returncode == 73:
+        return None  # A foreground sync/transfer holds the single SSH slot.
+    if snapshot and proc.returncode == 124:
+        raise RuntimeError("SSH snapshot timed out after 4.5s")
     if proc.returncode:
         error = (proc.stderr or proc.stdout).replace("\0", "").strip()
         # Colab's proxy emits the useful reason before SSH's generic kex error.
@@ -318,7 +326,8 @@ def apply_snapshot(root, colab):
 class Telemetry:
     """Single writer, immutable published snapshots. No I/O under the state lock."""
 
-    def __init__(self, root=ARTIFACTS, interval=20, remote=True):
+    def __init__(self, root=ARTIFACTS, interval=20, remote=True, write_snapshot=False):
+        self.write_snapshot = write_snapshot
         self.root, self.interval = root, interval
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -347,9 +356,14 @@ class Telemetry:
         self.publish(disks=disk_health(), local=local, polling=True)
         if colab["enabled"]:
             try:
-                data = fetch_remote()
-                colab.update(online=True, error=None, last_ok_at=datetime.now(timezone.utc).isoformat(),
-                             last_ok_data=data, snapshot_at=None)
+                data = fetch_remote(snapshot=True) if self.write_snapshot else fetch_remote()
+                if data is not None:
+                    if self.write_snapshot:
+                        tmp = self.root / "live_colab.json.tmp"
+                        tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
+                        tmp.replace(self.root / "live_colab.json")
+                    colab.update(online=True, error=None, last_ok_at=datetime.now(timezone.utc).isoformat(),
+                                 last_ok_data=data, snapshot_at=None)
             except subprocess.TimeoutExpired:
                 colab.update(online=False, error="WSL SSH timed out after 20s")
             except Exception as exc:
@@ -420,6 +434,8 @@ def main():
     parser.add_argument("--artifacts-dir", type=Path, default=ARTIFACTS)
     parser.add_argument("--poll-interval", type=float, default=20)
     parser.add_argument("--no-remote", action="store_true")
+    parser.add_argument("--write-snapshot", action="store_true",
+                        help="Use one short SSH poll and atomically publish live_colab.json")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
     if args.smoke_test:
@@ -429,7 +445,7 @@ def main():
         return
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         parser.error("--poll-interval must be positive and finite")
-    telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote)
+    telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote, args.write_snapshot)
     with DashboardServer((args.host, args.port), telemetry) as server:
         print(f"Dashboard: http://{args.host}:{server.server_port}/", flush=True)
         try:

@@ -43,12 +43,18 @@ class SciBERTTextBackbone(nn.Module):
     def __init__(
         self,
         model_name: str = "allenai/scibert_scivocab_uncased",
-        freeze_layers: int = 8,
+        freeze_layers: int = 4,
+        gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         from transformers import AutoModel
 
+        if model_name != "allenai/scibert_scivocab_uncased":
+            raise ValueError("Expected pretrained SciBERT")
         self.backbone = AutoModel.from_pretrained(model_name)
+        if gradient_checkpointing:
+            self.backbone.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False})
         self.hidden_size = int(self.backbone.config.hidden_size)
         self._apply_freeze(freeze_layers)
 
@@ -71,8 +77,9 @@ class SciBERTTextBackbone(nn.Module):
         """Return `(pooled_vec [B, 768], seq_hidden [B, L, 768])`."""
         out = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
         seq_hidden = out.last_hidden_state
-        mask = attention_mask.unsqueeze(-1).type_as(seq_hidden)
-        pooled = (seq_hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
+        mask = attention_mask.unsqueeze(-1).float()
+        pooled = (seq_hidden.float() * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        pooled = pooled + out.pooler_output.float()
         return pooled, seq_hidden
 
 
@@ -81,7 +88,7 @@ class ChemTextAligner(nn.Module):
 
     def __init__(
         self,
-        chem_in_dim: int = 256,
+        chem_in_dim: int = 768,
         text_in_dim: int = 768,
         proj_hidden_dim: int = 512,
         align_dim: int = 256,
@@ -109,7 +116,9 @@ class ChemTextAligner(nn.Module):
         e_text = self.encode_text(text_pooled)
 
         scale = self.logit_scale.float().clamp(max=math.log(100.0)).exp()
-        logits_t2m = scale * (e_text @ e_mol.t())
+        # Autocast would otherwise downcast even explicitly FP32 operands.
+        with torch.amp.autocast(e_mol.device.type, enabled=False):
+            logits_t2m = scale * (e_text.float() @ e_mol.float().t())
         logits_m2t = logits_t2m.t()
 
         labels = torch.arange(e_mol.size(0), device=e_mol.device)

@@ -9,7 +9,8 @@ data:
   train_split: "train_no_leak.jsonl"
   representation: "selfies"  # "selfies" (recommended, ~100% valid SMILES) or "smiles"
   max_mol_len: 256
-  max_text_len: 256
+  max_text_len: 224
+  max_cache_text_len: 160
   smiles_aug_prob: 0.5
 
 chem_vae:
@@ -57,16 +58,22 @@ chem_vae:
 alignment:
   chem_in_dim: 768
   text_model_name: "allenai/scibert_scivocab_uncased"
-  freeze_text_layers: 8   # freeze layers 0..7, fine-tune layers 8..11
+  text_in_dim: 768
+  freeze_text_layers: 4
+  gradient_checkpointing: true
   align_dim: 256
   proj_hidden_dim: 512
-  dropout: 0.1
+  dropout: 0.15
   init_temperature: 0.07
-  batch_size: 64
-  grad_accum: 2
-  lr_text: 2.0e-5
-  lr_proj: 3.0e-4
-  weight_decay: 0.01
+  noise_std: 0.05
+  batch_size: 128
+  grad_accum: 1
+  lr_text: 3.0e-5
+  lr_proj: 5.0e-4
+  min_lr: 1.0e-6
+  warmup_fraction: 0.1
+  grad_clip: 1.0
+  weight_decay: 0.02
   epochs: 25
 
 mlp_baseline:

@@ -263,7 +263,7 @@ function molecules(run){
  $('samples').innerHTML=pairs.map(pair=>{
    const ref=pair.ref??pair.reference??pair.target??pair.ref_smiles;
    const pred=pair.pred??pair.predicted??pair.prediction??pair.pred_smiles;
-   const sim=pair.similarity??pair.morgan_fts??pair.tanimoto;
+   const sim=pair.cosine??pair.similarity??pair.morgan_fts??pair.tanimoto;
    const exact=pair.exact_match??pair.exact??(ref!=null&&pred!=null&&ref===pred);
    function line(title,value,len){
      const tokens=len!=null?len+' 个词元':value!=null?String(value).length+' 个字符':'—';
@@ -271,15 +271,17 @@ function molecules(run){
    }
    return `<div class="pair">${pill(exact?'完全匹配':'不匹配',exact?'ok':'warn')}
      ${sim!=null?'<small>相似度 '+fixed(sim)+'</small>':''}
+     ${pair.prompt?'<small>真实排名 '+esc(pair.rank)+'</small>'+line('检索文本',pair.prompt):''}
      <br>${line('参考值',ref,pair.ref_len??pair.reference_length)}${line('预测值',pred,pair.pred_len??pair.pred_length)}</div>`;
  }).join('')||empty('此任务暂无 SMILES 对照样本');
 }
 
-const colors=['#43dfbf','#73aaff','#ffb36b','#bc99ff'];
+const colors=['#43dfbf','#73aaff','#ffb36b','#bc99ff','#f38fb4','#e2d66b'];
 const groups=[
  ['损失曲线',[['loss','总损失',0],['recon_loss','重建损失',1],['inv_loss','不变性损失',2],['flow_loss','流匹配损失',3]]],
  ['质量指标',[['exact_match','精确重建率',1],['morgan_fts','Morgan 指纹相似度',0],['validity','有效率',3],
-                     ['t2m_r@1','R@1',1],['t2m_r@5','R@5',0],['t2m_r@10','R@10',3]]],
+                     ['t2m_r@1','文→分 R@1',1],['t2m_r@5','文→分 R@5',0],['t2m_r@10','文→分 R@10',3],
+                     ['m2t_r@1','分→文 R@1',2],['m2t_r@5','分→文 R@5',4],['m2t_r@10','分→文 R@10',5]]],
  ['潜空间与优化状态',[['mu_std','μ 标准差',3],['kl_raw','原始 KL',2],['active_dims','活跃维度',0],['lr','学习率',1]]]
 ];
 function fmt(key,value,quality){

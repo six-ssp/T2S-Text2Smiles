@@ -9,6 +9,7 @@ data:
   representation: "selfies"
   max_mol_len: 32
   max_text_len: 24
+  max_cache_text_len: 16
   smiles_aug_prob: 0.5
 
 chem_vae:
@@ -38,6 +39,11 @@ chem_vae:
 alignment:
   chem_in_dim: 64
   text_model_name: "dummy"
+  text_in_dim: 64
+  noise_std: 0.05
+  min_lr: 1.0e-6
+  warmup_fraction: 0.1
+  grad_clip: 1.0
   freeze_text_layers: 0
   align_dim: 64
   proj_hidden_dim: 64

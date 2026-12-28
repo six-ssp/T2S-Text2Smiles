@@ -174,3 +174,54 @@ truncated inputs; `val_len256` excludes them. Unknown validation symbols are not
 filtered. FTS uses valid pairs only. Novelty excludes all training-union
 molecules; `novelty_vs_chebi` uses only ChEBI for comparison with v1.
 Cross-modal recall needs Stage 2.
+
+## M2: SciBERT alignment and frozen feature export
+
+On Windows, start **one** dashboard/poller from the repo:
+
+```powershell
+python scripts/dashboard_server.py --port 8765 --poll-interval 45 --write-snapshot
+```
+
+The poller publishes `E:\t2s_artifacts\live_colab.json` atomically and skips
+SSH while the WSL job wrapper holds the lock. If SSH is already occupied,
+use `--no-remote` **instead of** `--write-snapshot` and run
+`python scripts/monitor_colab.py --kernel` separately (requires the WSL
+Colab CLI). This fallback reads telemetry without opening another SSH session.
+Never run two snapshot writers. Both modes wait locally.
+
+After local `pytest -q tests/test_smoke.py`, from WSL, run these jobs
+**one at a time**. Each launch syncs local sources and returns immediately.
+Check the dashboard for exit status before starting the next job.
+
+```bash
+bash scripts/colab_job.sh m2_tests 'OMP_NUM_THREADS=2 pytest -v'
+bash scripts/colab_job.sh select_stage1 'python scripts/select_stage1.py'
+# If Phase A wins:
+bash scripts/colab_job.sh pull m1_v2_a
+bash scripts/colab_job.sh stage2_align 'export OMP_NUM_THREADS=2 HF_HUB_DISABLE_XET=1; python scripts/train_align.py --auto-resume && python scripts/cache_latents.py'
+# After export and verification:
+bash scripts/colab_job.sh pull m2
+```
+
+The selector checks both M1-v2 hashes, evaluates the Phase A EMA against
+the Phase B full evaluation, and records `runs/stage1_vae_v2/frozen.json`.
+It does not overwrite either candidate. The aligner requires the matching
+v2 vocabulary, M0 splits and augmented views. Only canonical eligible training
+rows contribute to `latent_stats.pt`; the FP16 multi-view cache is tied to
+the locked checkpoint and data hashes. Keep `latest.pt` and `best.pt`
+together for epoch-boundary resume. Never use the test split for selection.
+
+The full protocol ranks the paired **row** by cosine (stable index tie-break)
+after FP16 embedding storage and FP32 renormalization. The 64-way diagnostic
+uses a seed-42 permutation and 51 full disjoint batches, excluding 10 rows
+from that diagnostic only. Selection maximizes mean bidirectional R@10,
+then text-to-molecule R@1. Results and five fixed-seed examples are in
+`runs/stage2_align/metrics.json`.
+
+M3 must consume only the shards listed in the completed
+`latent_cache/manifest.json`. Use `z_norm` for training and reranking;
+restore `z_norm.float() * z_std + z_mean` before decoding. Mask out
+`True` positions in `text_pad_mask`. Token states are cut/padded to 160
+**after** the 224-token encoder pass so `e_text` matches retrieval.
+Test shards are export-only until final M3 evaluation. No shards leave Colab.

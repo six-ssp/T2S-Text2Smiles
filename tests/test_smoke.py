@@ -48,6 +48,52 @@ def run_script(name, *args):
     subprocess.run([sys.executable, str(script), *args], check=True)
 
 
+def test_stage2_standardization(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from stage2_data import fit_stats, normalize, denormalize
+
+    mu = torch.randn(128, 32, 24) * 4.91 + 0.98
+    stats = fit_stats(mu)
+    assert stats["z_mean"].shape == stats["z_std"].shape == (1, 32, 24)
+    z = normalize(mu, stats)
+    torch.testing.assert_close(z.mean(0), torch.zeros_like(z[0]))
+    torch.testing.assert_close(z.std(0, correction=0), torch.ones_like(z[0]))
+    torch.testing.assert_close(denormalize(z, stats), mu)
+    torch.testing.assert_close(denormalize(z.half(), stats), mu, atol=.01, rtol=.001)
+    assert fit_stats(mu[:1])["z_std"].min().item() == pytest.approx(.001)
+
+
+def test_stage2_alignment():
+    run_script("train_align.py", "--smoke-test")
+
+
+def test_stage2_cache():
+    run_script("cache_latents.py", "--smoke-test")
+
+
+def test_stage2_protocol(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from select_stage1 import winner
+    from train_align import epoch_batches, retrieval
+
+    def score(exact, morgan):
+        return dict(val_len256=dict(exact_match=exact, morgan_fts=morgan))
+
+    assert winner(score(.9, .7), score(.8, 1.)) == "best_a.pt"
+    assert winner(score(.9, .7), score(.9, .8)) == "best.pt"
+    set_seed(42)
+    rows = [dict(inchikey=i//2, cid=i, description=str(i), smiles=str(i)) for i in range(130)]
+    batches = epoch_batches(rows, [[1, 2]]*130, 16)
+    assert len({i for b in batches for i in b}) == 128
+    assert all(len({rows[i]["inchikey"] for i in b}) == 16 for b in batches)
+    e = torch.eye(130).half()
+    report = retrieval(e, e, rows)
+    assert report["retrieval_64"]["queries"] == 128
+    assert report["val_len256"]["m2t_r@1"] == 1
+    assert report["val_len256"]["mean_neg_cos"] == 0
+    assert len(report["samples"]) == 5 and all(r["rank"] == 1 for r in report["samples"])
+
+
 @pytest.mark.skipif(not (chemistry.HAS_RDKIT and chemistry.HAS_SELFIES), reason="needs RDKit + SELFIES")
 def test_prepare_no_leak(tmp_path):
     run_script("prepare_data.py", "--smoke-test", "--out-dir", tmp_path)
