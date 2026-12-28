@@ -78,19 +78,23 @@ alignment:
 
 mlp_baseline:
   hidden_dim: 512
-  num_blocks: 3
+  num_blocks: 4
   dropout: 0.1
   batch_size: 256
-  lr: 3.0e-4
-  epochs: 50
+  lr: 5.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 0.01
+  grad_clip: 1.0
+  epochs: 60
 
 flow_prior:
   num_latents: 32
   latent_dim: 24
-  d_model: 384
+  d_model: 512
   n_heads: 8
-  n_layers: 6
-  d_ff: 1536
+  n_layers: 8
+  d_ff: 2048
+  qk_norm: true
   dropout: 0.1
   text_seq_dim: 768       # SciBERT hidden size
   global_cond_dim: 256    # Stage-2 aligned text vector dim
@@ -98,7 +102,14 @@ flow_prior:
   batch_size: 128
   lr: 2.0e-4
   ema_decay: 0.999
-  epochs: 200
+  epochs: 150
+  min_lr: 1.0e-5
+  weight_decay: 0.01
+  grad_clip: 1.0
+  warmup_steps: 500
+  align_aux_weight: 0.05
+  logit_normal_t: true
+  budget_seconds: 3300
   sample_steps: 40
-  cfg_scale: 2.2
+  cfg_scale: 2.0
   rerank_num_candidates: 8

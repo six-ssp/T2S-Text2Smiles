@@ -225,3 +225,32 @@ restore `z_norm.float() * z_std + z_mean` before decoding. Mask out
 `True` positions in `text_pad_mask`. Token states are cut/padded to 160
 **after** the 224-token encoder pass so `e_text` matches retrieval.
 Test shards are export-only until final M3 evaluation. No shards leave Colab.
+
+## M3: cached priors and one locked evaluation
+
+Use the original verified M2 workspace and vocabulary. On Windows with the
+existing project-local SELFIES package, set `$env:PYTHONPATH="$pwd\.venv\m0;$pwd\src"`.
+Run `python -m pytest -q tests/test_smoke.py --basetemp="$pwd\.pytest_tmp"`
+and `python -m pytest -v --basetemp="$pwd\.pytest_tmp"`. No Hugging Face
+downloads are needed for the synthetic CPU tests. Production evaluation
+requires diffusers on Colab. The MLP fallback uses the same parameter names
+as timm. Leave Colab's native PyTorch and transformers unchanged.
+
+From WSL, wait for each tmux job to finish:
+
+```bash
+bash scripts/colab_job.sh m3_tests 'OMP_NUM_THREADS=2 pytest -v'
+bash scripts/colab_job.sh stage3a_mlp 'python scripts/train_mlp_baseline.py --auto-resume'
+bash scripts/colab_job.sh stage3b_flow 'python scripts/train_flow_prior.py --auto-resume'
+bash scripts/colab_job.sh stage3_val 'python scripts/sample_and_eval.py'
+# Only once, after reviewing runs/stage3_eval/lock.json:
+bash scripts/colab_job.sh stage3_eval 'python scripts/sample_and_eval.py --final'
+bash scripts/colab_job.sh pull m3
+```
+
+The full resume state is in `checkpoints/<run>/latest.pt`; the inference-only
+`best.pt` contains the selected MLP or EMA flow. A lock binds both to the
+M1/M2 hashes and cache manifest. Both test denominators share one candidate
+bank. Predictions stay on Colab. The allowlisted pull verifies SHA-256 and
+writes model-specific dashboard views in `m3a` and `m3b`. See
+[the M3 report](docs/M3_RESULTS.md) for metric definitions and limitations.

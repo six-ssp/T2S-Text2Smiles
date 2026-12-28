@@ -341,3 +341,54 @@ def test_stage1_training_resume(tmp_path, monkeypatch):
     stats = json.loads((tmp_path / "runs/stage1_vae/metrics.json").read_text())
     assert stats["val_all"]["count"] == 3 and stats["invariance"]["count"] == 3
     assert len(stats["history"]) == 1
+
+
+@pytest.mark.parametrize("script", ["train_mlp_baseline.py", "train_flow_prior.py"])
+def test_m3_training(script):
+    run_script(script, "--smoke-test")
+
+
+def test_m3_aux_and_integrators():
+    from importlib.util import find_spec
+    from torch import nn
+    flow = ConditionalRectifiedFlow(4, 16, 64, 4, 2, 128, 64, 64, 0., 0.)
+    for block in flow.blocks:
+        for attn in (block.self_attn, block.cross_attn):
+            assert isinstance(attn.q_norm, nn.LayerNorm)
+            assert isinstance(attn.k_norm, nn.LayerNorm)
+    proj = nn.Linear(64, 64).eval().requires_grad_(False)
+    z, g, seq = torch.randn(4, 4, 16), torch.randn(4, 64), torch.randn(4, 8, 64)
+    mask = torch.zeros(4, 8, dtype=torch.bool)
+    losses = flow.compute_loss(z, g, seq, mask, chem_proj=proj)
+    assert torch.allclose(losses["loss"], losses["flow_loss"] + losses["align_aux_loss"])
+    losses["align_aux_loss"].backward()
+    assert flow.out_proj.weight.grad.norm() > 0 and proj.weight.grad is None
+    flow.cfg_drop_prob = 1.
+    assert flow.compute_loss(z, g, seq, mask, chem_proj=proj)["align_aux_loss"] == 0
+    flow.eval()
+    nn.init.constant_(flow.out_proj.bias, .25)
+    for solver in ("heun", "diffusers_euler"):
+        if solver == "diffusers_euler" and find_spec("diffusers") is None:
+            with pytest.raises(ImportError):
+                flow.sample(g, seq, mask, 3, 2., solver, z)
+        else:
+            assert torch.allclose(flow.sample(g, seq, mask, 3, 2., solver, z), z + .25, atol=1e-6)
+    with pytest.raises(ValueError):
+        flow.sample(g, seq, solver="unknown")
+
+
+def test_m3_sealed_evaluation():
+    run_script("sample_and_eval.py", "--smoke-test")
+
+
+def test_m3_diversity_and_split_guard(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from sample_and_eval import diversity, strict_score, Stage3
+    data = Stage3(tmp_path, True)
+    with pytest.raises(ValueError, match="Reserved"):
+        data.split("test_len256")
+    assert diversity([["CCO", "CCO"]])["mean_pairwise_morgan_distance"] == 0
+    assert diversity([["C", "O", ""]])["mean_pairwise_morgan_distance"] == 1
+    score = strict_score(data, ["CO"], ["CO"], torch.zeros(1, 4, 16), torch.ones(1, 64), ["C"])
+    assert score["validity"] == score["exact_match"] == score["morgan_fts"] == .5
+    assert score["valid_only"]["morgan_fts"] == 1 and score["novelty"] == 0

@@ -36,10 +36,10 @@ class DirectMLPProjector(nn.Module):
     def __init__(
         self,
         text_dim: int = 256,
-        num_latents: int = 8,
-        latent_dim: int = 32,
+        num_latents: int = 32,
+        latent_dim: int = 24,
         hidden_dim: int = 512,
-        num_blocks: int = 3,
+        num_blocks: int = 4,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
@@ -80,58 +80,81 @@ def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torc
     return x * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
 
-class _FlowDiTBlock(nn.Module):
-    """AdaLN-Zero + Self-Attention + Cross-Attention block operating over K latent slots."""
+class _Attention(nn.Module):
+    """Multi-head SDPA with independent per-head Q/K layer normalization."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, text_seq_dim: int, dropout: float = 0.1) -> None:
+    def __init__(self, width, heads, qk_norm, cross=False):
         super().__init__()
-        self.norm1 = nn.LayerNorm(d_model, elementwise_affine=False)
-        self.self_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+        if width % heads:
+            raise ValueError("Head dimension must be integral")
+        self.heads = heads
+        self.proj = nn.Linear(width, width if cross else 3 * width)
+        self.out = nn.Linear(width, width)
+        self.q_norm, self.k_norm = [
+            nn.LayerNorm(width // heads) if qk_norm else nn.Identity() for _ in range(2)
+        ]
 
-        self.norm2 = nn.LayerNorm(d_model)
-        self.cross_kv = nn.Linear(text_seq_dim, d_model)
-        self.cross_attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+    def _heads(self, a):
+        return a.reshape(*a.shape[:2], self.heads, -1).transpose(1, 2)
 
-        self.norm3 = nn.LayerNorm(d_model, elementwise_affine=False)
-        self.ffn = nn.Sequential(
-            nn.Linear(d_model, d_ff),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(d_ff, d_model),
-            nn.Dropout(dropout),
-        )
+    def prepare_kv(self, k, v):
+        return self.k_norm(self._heads(k)).to(v.dtype), self._heads(v)
 
-        # AdaLN-Zero produces (shift1, scale1, gate1, shift3, scale3, gate3).
-        self.ada_ln = nn.Sequential(nn.SiLU(), nn.Linear(d_model, 6 * d_model))
+    def forward(self, x, kv=None, visible=None):
+        if kv is None:
+            q, k, v = self.proj(x).chunk(3, -1)
+            k, v = self.prepare_kv(k, v)
+        else:
+            q = self.proj(x)
+            k, v = kv
+        # Autocast LayerNorm may promote to float; keep SDPA inputs homogeneous.
+        y = F.scaled_dot_product_attention(
+            self.q_norm(self._heads(q)).to(v.dtype), k, v, attn_mask=visible)
+        return self.out(y.transpose(1, 2).reshape_as(x))
+
+
+class _TorchMlp(nn.Module):
+    """State-dict compatible CPU fallback for timm.layers.Mlp."""
+
+    def __init__(self, width, hidden, drop):
+        super().__init__()
+        self.fc1 = nn.Linear(width, hidden)
+        self.fc2 = nn.Linear(hidden, width)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, x):
+        return self.drop(self.fc2(self.drop(F.gelu(self.fc1(x)))))
+
+
+class _FlowDiTBlock(nn.Module):
+    """DiT/SiT adaLN-Zero pattern, with a third gated text attention branch.
+
+    Architectural references: facebookresearch/DiT and willisma/SiT models.py.
+    Reimplemented for chemical slots, shared text KV and per-head QK norm.
+    """
+
+    def __init__(self, width, heads, hidden, dropout, qk_norm):
+        super().__init__()
+        self.norm1, self.norm2, self.norm3 = [
+            nn.LayerNorm(width, elementwise_affine=False) for _ in range(3)
+        ]
+        self.self_attn = _Attention(width, heads, qk_norm)
+        self.cross_attn = _Attention(width, heads, qk_norm, cross=True)
+        try:
+            from timm.layers import Mlp
+        except ImportError:
+            self.ffn = _TorchMlp(width, hidden, dropout)
+        else:
+            self.ffn = Mlp(width, hidden, drop=dropout)
+        self.ada_ln = nn.Sequential(nn.SiLU(), nn.Linear(width // 2, 7 * width))
         nn.init.zeros_(self.ada_ln[-1].weight)
         nn.init.zeros_(self.ada_ln[-1].bias)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        cond_vec: torch.Tensor,
-        text_seq: torch.Tensor,
-        text_pad_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        shift1, scale1, gate1, shift3, scale3, gate3 = self.ada_ln(cond_vec).chunk(6, dim=-1)
-
-        h1 = _modulate(self.norm1(x), shift1, scale1)
-        sa_out, _ = self.self_attn(h1, h1, h1, need_weights=False)
-        x = x + gate1.unsqueeze(1) * sa_out
-
-        kv = self.cross_kv(text_seq)
-        ca_out, _ = self.cross_attn(
-            query=self.norm2(x),
-            key=kv,
-            value=kv,
-            key_padding_mask=text_pad_mask,
-            need_weights=False,
-        )
-        x = x + ca_out
-
-        h3 = _modulate(self.norm3(x), shift3, scale3)
-        x = x + gate3.unsqueeze(1) * self.ffn(h3)
-        return x
+    def forward(self, x, cond, kv, visible):
+        a, b, g, h, c, d, f = self.ada_ln(cond).chunk(7, -1)
+        x = x + g[:, None] * self.self_attn(_modulate(self.norm1(x), a, b))
+        x = x + h[:, None] * self.cross_attn(self.norm2(x), kv, visible)
+        return x + f[:, None] * self.ffn(_modulate(self.norm3(x), c, d))
 
 
 class ConditionalRectifiedFlow(nn.Module):
@@ -145,16 +168,17 @@ class ConditionalRectifiedFlow(nn.Module):
 
     def __init__(
         self,
-        num_latents: int = 8,
-        latent_dim: int = 32,
-        d_model: int = 384,
+        num_latents: int = 32,
+        latent_dim: int = 24,
+        d_model: int = 512,
         n_heads: int = 8,
-        n_layers: int = 6,
-        d_ff: int = 1536,
+        n_layers: int = 8,
+        d_ff: int = 2048,
         text_seq_dim: int = 768,
         global_cond_dim: int = 256,
         dropout: float = 0.1,
         cfg_drop_prob: float = 0.10,
+        qk_norm: bool = True,
     ) -> None:
         super().__init__()
         self.num_latents = num_latents
@@ -182,8 +206,10 @@ class ConditionalRectifiedFlow(nn.Module):
         self.null_global_cond = nn.Parameter(torch.zeros(1, global_cond_dim))
         self.null_text_seq = nn.Parameter(torch.zeros(1, 1, text_seq_dim))
 
+        self.text_kv = nn.Linear(text_seq_dim, 2 * d_model)
+        self.cond_reduce = nn.Linear(d_model, d_model // 2)
         self.blocks = nn.ModuleList(
-            [_FlowDiTBlock(d_model, n_heads, d_ff, text_seq_dim, dropout=dropout) for _ in range(n_layers)]
+            [_FlowDiTBlock(d_model, n_heads, d_ff, dropout, qk_norm) for _ in range(n_layers)]
         )
         self.final_norm = nn.LayerNorm(d_model, elementwise_affine=False)
         self.final_ada = nn.Sequential(nn.SiLU(), nn.Linear(d_model, 2 * d_model))
@@ -193,129 +219,97 @@ class ConditionalRectifiedFlow(nn.Module):
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
 
-    def forward(
-        self,
-        z_t: torch.Tensor,
-        t: torch.Tensor,
-        global_cond: torch.Tensor,
-        text_seq: torch.Tensor,
-        text_pad_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Predict velocity field `v_theta(z_t, t, cond)` with shape `(B, K, latent_dim)`."""
-        t_emb = self.time_mlp(_sinusoidal_timestep_embedding(t, self.d_model).to(z_t.dtype))
-        c_emb = self.global_cond_mlp(global_cond)
-        cond_vec = t_emb + c_emb
+    def _context(self, global_cond, text_seq, text_pad_mask):
+        visible = None if text_pad_mask is None else ~text_pad_mask[:, None, None, :]
+        kv = self.text_kv(text_seq).chunk(2, -1)
+        # Key normalization differs by layer but not by ODE step.
+        layers = [block.cross_attn.prepare_kv(*kv) for block in self.blocks]
+        return self.global_cond_mlp(global_cond), layers, visible
 
-        x = self.in_proj(z_t) + self.slot_pos
-        for blk in self.blocks:
-            x = blk(x, cond_vec=cond_vec, text_seq=text_seq, text_pad_mask=text_pad_mask)
+    def _velocity(self, z, t, context):
+        global_emb, layers, visible = context
+        cond = self.time_mlp(_sinusoidal_timestep_embedding(t, self.d_model)) + global_emb
+        reduced = self.cond_reduce(cond)
+        x = self.in_proj(z) + self.slot_pos
+        for block, kv in zip(self.blocks, layers):
+            x = block(x, reduced, kv, visible)
+        shift, scale = self.final_ada(cond).chunk(2, -1)
+        return self.out_proj(_modulate(self.final_norm(x), shift, scale))
 
-        shift, scale = self.final_ada(cond_vec).chunk(2, dim=-1)
-        x = _modulate(self.final_norm(x), shift, scale)
-        return self.out_proj(x)
+    def forward(self, z_t, t, global_cond, text_seq, text_pad_mask=None):
+        return self._velocity(z_t, t, self._context(global_cond, text_seq, text_pad_mask))
 
-    def _apply_cfg_dropout(
-        self,
-        global_cond: torch.Tensor,
-        text_seq: torch.Tensor,
-        text_pad_mask: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        if not self.training or self.cfg_drop_prob <= 0.0:
-            return global_cond, text_seq, text_pad_mask
-
-        bsz = global_cond.size(0)
-        drop_mask = torch.rand(bsz, device=global_cond.device) < self.cfg_drop_prob
-        if not drop_mask.any():
-            return global_cond, text_seq, text_pad_mask
-
-        null_g = self.null_global_cond.expand(bsz, -1).to(global_cond.dtype)
-        global_cond = torch.where(drop_mask.unsqueeze(1), null_g, global_cond)
-
-        seq_len = text_seq.size(1)
-        null_s = self.null_text_seq.expand(bsz, seq_len, -1).to(text_seq.dtype)
-        text_seq = torch.where(drop_mask[:, None, None], null_s, text_seq)
-
-        if text_pad_mask is not None:
-            # Keep position 0 unmasked for dropped samples so cross-attention is always finite.
-            uncond_mask = torch.ones_like(text_pad_mask, dtype=torch.bool)
-            uncond_mask[:, 0] = False
-            text_pad_mask = torch.where(drop_mask.unsqueeze(1), uncond_mask, text_pad_mask)
-
-        return global_cond, text_seq, text_pad_mask
-
-    def compute_loss(
-        self,
-        z_1: torch.Tensor,
-        global_cond: torch.Tensor,
-        text_seq: torch.Tensor,
-        text_pad_mask: Optional[torch.Tensor] = None,
-        logit_normal_t: bool = True,
-    ) -> Dict[str, torch.Tensor]:
-        """Rectified Flow velocity-matching loss along `z_t = (1 - t) z_0 + t z_1`."""
-        bsz = z_1.size(0)
+    def compute_loss(self, z_1, global_cond, text_seq, text_pad_mask=None,
+                     logit_normal_t=True, chem_proj=None, align_aux_weight=0.05):
+        z_1 = z_1.float()
         z_0 = torch.randn_like(z_1)
-        if logit_normal_t:
-            t = torch.sigmoid(torch.randn(bsz, device=z_1.device, dtype=z_1.dtype))
-        else:
-            t = torch.rand(bsz, device=z_1.device, dtype=z_1.dtype)
-
-        t_view = t.view(bsz, 1, 1)
-        z_t = (1.0 - t_view) * z_0 + t_view * z_1
-        v_target = z_1 - z_0
-
-        g_in, seq_in, mask_in = self._apply_cfg_dropout(global_cond, text_seq, text_pad_mask)
-        v_pred = self.forward(z_t, t, global_cond=g_in, text_seq=seq_in, text_pad_mask=mask_in)
-        loss = F.mse_loss(v_pred.float(), v_target.float())
-        return {"loss": loss}
+        n, device = len(z_1), z_1.device
+        t = torch.randn(n, device=device).sigmoid() if logit_normal_t else torch.rand(n, device=device)
+        z_t = torch.lerp(z_0, z_1, t[:, None, None])
+        drop = torch.rand(n, device=device) < (self.cfg_drop_prob if self.training else 0.)
+        g = torch.where(drop[:, None], self.null_global_cond, global_cond)
+        seq = torch.where(drop[:, None, None], self.null_text_seq.to(text_seq.dtype), text_seq)
+        mask = text_pad_mask
+        if mask is not None:
+            mask = torch.where(drop[:, None], torch.arange(seq.size(1), device=device) > 0, mask)
+        v = self(z_t, t, g, seq, mask).float()
+        fm = F.mse_loss(v, z_1 - z_0)
+        aux = fm.new_zeros(())
+        if chem_proj is not None and align_aux_weight:
+            # Freeze parameters, not the path from the semantic objective to v.
+            with torch.amp.autocast(device.type, enabled=False):
+                endpoint = z_t + (1 - t[:, None, None]) * v
+                projected = chem_proj(endpoint.flatten(1))
+                dist = 1 - F.cosine_similarity(projected, global_cond.float())
+                aux = align_aux_weight * (t.square() * (~drop) * dist).mean()
+        return dict(loss=fm + aux, flow_loss=fm.detach(), align_aux_loss=aux)
 
     @torch.no_grad()
-    def sample(
-        self,
-        global_cond: torch.Tensor,
-        text_seq: torch.Tensor,
-        text_pad_mask: Optional[torch.Tensor] = None,
-        num_steps: int = 40,
-        cfg_scale: float = 2.2,
-        solver: str = "heun",
-        noise: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Integrate the learned ODE from `t=0` (Gaussian noise) to `t=1` (chemical latent)."""
-        bsz = global_cond.size(0)
-        device = global_cond.device
-        dtype = global_cond.dtype
+    def sample(self, global_cond, text_seq, text_pad_mask=None, num_steps=40,
+               cfg_scale=2., solver="heun", noise=None):
+        """FP32 integration, caching static conditioning for both CFG branches."""
+        if num_steps < 1 or solver not in ("heun", "diffusers_euler", "euler"):
+            raise ValueError("Invalid steps or ODE solver")
+        n, device = len(global_cond), global_cond.device
+        z = (torch.randn(n, self.num_latents, self.latent_dim, device=device)
+             if noise is None else noise.to(device=device, dtype=torch.float32))
+        g, seq, mask = global_cond, text_seq, text_pad_mask
+        if cfg_scale != 1:
+            if mask is None:
+                mask = torch.zeros(seq.shape[:2], dtype=torch.bool, device=device)
+            null = torch.ones_like(mask)
+            null[:, 0] = False
+            mask = torch.cat((null, mask))
+            g = torch.cat((self.null_global_cond.expand_as(g), g))
+            seq = torch.cat((self.null_text_seq.to(seq.dtype).expand_as(seq), seq))
+        ctx = self._context(g, seq, mask)
 
-        z = (
-            noise.to(device=device, dtype=dtype)
-            if noise is not None
-            else torch.randn(bsz, self.num_latents, self.latent_dim, device=device, dtype=dtype)
-        )
-        ts = torch.linspace(0.0, 1.0, num_steps + 1, device=device, dtype=dtype)
+        def velocity(x, t):
+            inputs = torch.cat((x, x)) if cfg_scale != 1 else x
+            v = self._velocity(inputs, t.expand(len(inputs)), ctx).float()
+            if cfg_scale == 1:
+                return v
+            uncond, cond = v.chunk(2)
+            return torch.lerp(uncond, cond, cfg_scale)
 
-        use_cfg = abs(cfg_scale - 1.0) > 1e-6
-        if use_cfg:
-            null_g = self.null_global_cond.expand(bsz, -1).to(dtype)
-            null_s = self.null_text_seq.expand(bsz, 1, -1).to(dtype)
-            null_mask = torch.zeros(bsz, 1, device=device, dtype=torch.bool)
-
-        def velocity(z_cur: torch.Tensor, t_scalar: torch.Tensor) -> torch.Tensor:
-            t_vec = t_scalar.expand(bsz)
-            v_cond = self.forward(z_cur, t_vec, global_cond=global_cond, text_seq=text_seq, text_pad_mask=text_pad_mask)
-            if not use_cfg:
-                return v_cond
-            v_uncond = self.forward(z_cur, t_vec, global_cond=null_g, text_seq=null_s, text_pad_mask=null_mask)
-            return v_uncond + cfg_scale * (v_cond - v_uncond)
-
-        solver_l = solver.lower().strip()
-        for i in range(num_steps):
-            t0, t1 = ts[i], ts[i + 1]
-            dt = t1 - t0
-            v0 = velocity(z, t0)
-            if solver_l == "heun" and i < num_steps - 1:
-                z_euler = z + dt * v0
-                v1 = velocity(z_euler, t1)
-                z = z + 0.5 * dt * (v0 + v1)
-            else:
-                z = z + dt * v0
+        if solver == "diffusers_euler":
+            from diffusers import FlowMatchEulerDiscreteScheduler
+            scheduler = FlowMatchEulerDiscreteScheduler(shift=1.0)
+            scheduler.set_timesteps(num_steps, device=device)
+            # HF integrates descending noise fraction sigma=1-t; dz/dsigma=-v.
+            for i, step in enumerate(scheduler.timesteps):
+                v = velocity(z, 1 - scheduler.sigmas[i].to(device))
+                z = scheduler.step(-v, step, z, return_dict=False)[0]
+        else:
+            ts = torch.linspace(0, 1, num_steps + 1, device=device)
+            dt = 1 / num_steps
+            for i in range(num_steps):
+                v = velocity(z, ts[i])
+                proposal = z + dt * v
+                if solver == "heun":
+                    z = z + .5 * dt * (v + velocity(proposal, ts[i+1]))
+                else:
+                    z = proposal
         return z
 
 

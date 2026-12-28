@@ -25,7 +25,7 @@ flowchart LR
     end
 
     subgraph S3["Stage 3B: Conditional Rectified Flow Prior"]
-        Noise["z_0 ~ N(0, I) (32 x 24)"] --> RF["6L Flow Transformer (AdaLN + Cross-Attn)"]
+        Noise["z_0 ~ N(0, I) (32 x 24)"] --> RF["8L Flow Transformer (AdaLN + Cross-Attn)"]
         SB2["SciBERT Seq + Aligned e_text"] --> RF
         RF -->|"32-50 ODE Steps + CFG"| Zhat["Generated z_hat (32 x 24)"]
         Zhat --> Dec2["Frozen Stage-1 Decoder -> SMILES"]
@@ -69,12 +69,14 @@ flowchart LR
   - Sample $z_0 \sim \mathcal{N}(0, I)$ and data latent $z_1 = z_{\text{mol}}$ (standardized per-channel using training-set mean/std).
   - Linear interpolation at $t \sim \text{LogitNormal}(0, 1)$ (or $\mathcal{U}[0,1]$):
     $$z_t = (1 - t)\, z_0 + t\, z_1, \qquad u_{\text{target}} = z_1 - z_0$$
-  - Velocity network $v_\theta(z_t, t, c_{\text{global}}, C_{\text{seq}})$: 6-layer Flow Transformer (`d_model=384`, 8 heads, ~20–30M params) over the $K=32$ latent tokens, modulated by **AdaLN-Zero** from `(timestep + aligned e_text)` and **Cross-Attention** to SciBERT token features `C_seq`.
+  - Velocity network $v_\theta(z_t, t, c_{\text{global}}, C_{\text{seq}})$: 8-layer DiT/SiT-style Transformer (`d_model=512`, 8 heads, 39.18M params) over the $K=32$ latent tokens, modulated by **AdaLN-Zero** from `(timestep + aligned e_text)` and **Cross-Attention** to SciBERT token features `C_seq`.
   - Loss: $\mathcal{L}_{\text{FM}} = \mathbb{E}\left[\|v_\theta(z_t, t, c) - (z_1 - z_0)\|_2^2\right]$.
   - **Classifier-Free Guidance (CFG)**: Drop text conditioning with probability $p_{\text{drop}} = 0.10$ during training; sample via 32–50 step **Heun (2nd-order) or Euler ODE** with guidance scale $w \in [1.5, 3.0]$:
     $$v_{\text{cfg}} = v_\theta(z_t, t, \varnothing) + w \cdot \left(v_\theta(z_t, t, c) - v_\theta(z_t, t, \varnothing)\right)$$
-- **Alignment-Guided Best-of-N Reranking (Synergy with Stage 2)**:
-  - Sample $N \in \{4, 8\}$ candidates from distinct random seeds $z_0^{(i)}$ in a single batched ODE call on T4 (`< 0.2s`), decode to canonical SMILES, filter invalid ones (if in SMILES mode), re-encode via Stage-2 chemical projector, and select the highest cosine similarity $\langle e_{\text{mol}}^{(i)}, e_{\text{text}} \rangle$.
+- **Architecture:** independently implemented [DiT](https://github.com/facebookresearch/DiT) / [SiT](https://github.com/willisma/SiT) modulation for chemical slots. Use three zero-initialized gates, shared SciBERT KV projection, per-block query/key normalization, a 256-wide modulation bottleneck and timm Mlp. Cache normalized text keys during sampling. There is no image patchifier or pretrained image checkpoint.
+- **Endpoint objective:** add 0.05 times the batch mean of `t² * keep * (1 - cosine(chem_proj(flatten(z_t + (1-t)*v)), e_text))`. Project in FP32 with a frozen head; preserve derivatives to the velocity field.
+- **Integration:** Heun uses two field evaluations per step. For FlowMatchEulerDiscreteScheduler the noise fraction decreases: `sigma = 1-t`, so pass `-v`. Guidance combines conditional and learned null branches.
+- **Best-of-N:** score standardized candidates directly by frozen chemical projector cosine before greedy decoding. This is a latent-space score, not a measure of decoded graph correctness. Compare candidate one against the winner of the same eight draws. Only validation diversity and the coverage diagnostic require decoding every candidate.
 
 ---
 
@@ -85,4 +87,4 @@ flowchart LR
 | Stage 1: ChemVAE | 6L Enc + 2 latent blocks + 6L Dec (~30M) | FP16 AMP | A: 96, B: 64 | see peak_vram_mb in metrics.json |
 | Stage 2: SciBERT Align | SciBERT (top 8L) + Projectors | FP16 AMP | 128, no accumulation | see peak_vram_mb |
 | Stage 3A: MLP Baseline | MLP (~2M, cached latents) | FP16 AMP | 256 | < 1 GB |
-| Stage 3B: Flow Prior | 6L Flow Transformer (~25M, cached) | FP16 AMP | 64–128 | ~2–4 GB |
+| Stage 3B: Flow Prior | 8L Flow Transformer (~39M, cached) | FP16 AMP | 64–128 | ~10 GB incl. cached training shards |

@@ -21,6 +21,42 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m3 ]]; then
+      mkdir -p "$dest"/{m3,m3a,m3b}
+      for entry in stage3a_mlp:mlp_best.pt stage3b_flow:flow_best.pt stage3_eval:metrics.json; do
+        run=${entry%:*}
+        name=${entry#*:}
+        source="checkpoints/$run/best.pt"
+        if [[ $name == metrics.json ]]; then source="runs/$run/metrics.json"; fi
+        rsync -av --partial-dir=.partial --max-size=200m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/$source" "$dest/m3/$name"
+      done
+      cd "$dest"
+      python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+
+metrics = json.loads(Path("m3/metrics.json").read_text())
+for label, kind, run, model, name in (
+    ("m3a", "mlp_baseline", "stage3a_mlp", "mlp", "mlp_best.pt"),
+    ("m3b", "flow_prior", "stage3b_flow", "flow_8", "flow_best.pt"),
+):
+    h = hashlib.sha256()
+    with Path("m3", name).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            h.update(chunk)
+    report = metrics["training"][run]
+    if not h.hexdigest() == metrics["lock"]["sha256"][kind] == report["best_sha256"]:
+        raise SystemExit(f"{name}: SHA256 mismatch")
+    print("Verified", name, h.hexdigest())
+    view = dict(report, test=metrics["test_len256"][model], model=model,
+                test_rdkit=metrics["test_rdkit"][model])
+    tmp = Path(label, "metrics.tmp")
+    tmp.write_text(json.dumps(view, indent=2, allow_nan=False))
+    tmp.replace(Path(label, "metrics.json"))
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m2 || ${2:-} == m1_v2_a ]]; then
       if [[ $2 == m2 ]]; then
         target="$dest/m2"
