@@ -16,17 +16,17 @@ venv/
 env/
 conda-meta/
 
-# NEVER commit datasets, checkpoints, caches, or heavy artifacts
-data/
-datasets/
-outputs/
-runs/
-logs/
-checkpoints/
-latent_cache/
-hf_cache/
-torch_cache/
-Pretrain/
+# NEVER commit datasets, checkpoints, caches, or heavy artifacts (anchored to repo root)
+/data/
+/datasets/
+/outputs/
+/runs/
+/logs/
+/checkpoints/
+/latent_cache/
+/hf_cache/
+/torch_cache/
+/Pretrain/
 *.pt
 *.pth
 *.ckpt

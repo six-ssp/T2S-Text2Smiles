@@ -23,13 +23,13 @@ rsync -avz --delete \
   --exclude '.git/' \
   --exclude '__pycache__/' \
   --exclude '.pytest_cache/' \
-  --exclude 'data/' \
-  --exclude 'outputs/' \
-  --exclude 'runs/' \
-  --exclude 'logs/' \
-  --exclude 'checkpoints/' \
-  --exclude 'latent_cache/' \
-  --exclude 'hf_cache/' \
+  --exclude '/data/' \
+  --exclude '/outputs/' \
+  --exclude '/runs/' \
+  --exclude '/logs/' \
+  --exclude '/checkpoints/' \
+  --exclude '/latent_cache/' \
+  --exclude '/hf_cache/' \
   --exclude '*.pt' \
   --exclude '*.pth' \
   --exclude '*.ckpt' \
