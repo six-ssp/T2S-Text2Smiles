@@ -2,10 +2,12 @@
 
 from .alignment import ChemTextAligner, ResidualProjector, SciBERTTextBackbone, compute_retrieval_metrics
 from .chem_vae import PerceiverChemVAE
+from .hybrid_decoder import ChemicalLatentHybridDecoder
 from .flow_prior import ConditionalRectifiedFlow, DirectMLPProjector, select_best_by_alignment
 
 __all__ = [
     "PerceiverChemVAE",
+    "ChemicalLatentHybridDecoder",
     "ResidualProjector",
     "SciBERTTextBackbone",
     "ChemTextAligner",

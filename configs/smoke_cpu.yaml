@@ -82,3 +82,23 @@ flow_prior:
   sample_steps: 4
   cfg_scale: 2.0
   rerank_num_candidates: 2
+
+hybrid_decoder:
+  max_mol_len: 32
+  max_text_len: 24
+  batch_size: 2
+  grad_accum: 2
+  grad_clip: 1.0
+  label_smoothing: 0.05
+  ema_decay: 0.999
+  chem_drop_prob: 0.15
+  lr_text: 5.0e-5
+  lr_dec: 3.0e-4
+  weight_decay: 0.01
+  min_lr: 1.0e-5
+  warmup_fraction: 0.05
+  epochs: 1
+  budget_seconds: 3000
+  eval_every: 1
+  beam_size: 5
+  length_penalty: 0.6

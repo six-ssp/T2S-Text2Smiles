@@ -21,6 +21,34 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m4 ]]; then
+      target="$dest/m4"
+      mkdir -p "$target"
+      cd "$target"
+      # Keep resumes, candidate banks, predictions and data on Colab.
+      for file in checkpoints/stage4_hybrid/best.pt runs/stage4_eval/m4a_rerank_metrics.json runs/stage4_eval/metrics.json; do
+        name=${file##*/}
+        if [[ $name == best.pt ]]; then name=hybrid_best.pt; fi
+        rsync -av --partial-dir=.partial --max-size=550m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/$file" "$name"
+      done
+      python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+
+report = json.loads(Path("metrics.json").read_text())
+if report["m4a"] != json.loads(Path("m4a_rerank_metrics.json").read_text()):
+    raise SystemExit("M4-A report mismatch")
+digest = hashlib.sha256()
+with Path("hybrid_best.pt").open("rb") as stream:
+    for chunk in iter(lambda: stream.read(1024**2), b""):
+        digest.update(chunk)
+if digest.hexdigest() != report["best_sha256"]:
+    raise SystemExit("Hybrid digest mismatch")
+print("Verified hybrid_best.pt", digest.hexdigest())
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m3 ]]; then
       mkdir -p "$dest"/{m3,m3a,m3b}
       for entry in stage3a_mlp:mlp_best.pt stage3b_flow:flow_best.pt stage3_eval:metrics.json; do
@@ -139,7 +167,7 @@ print("Verified best.pt", checksum.hexdigest())
 PY
       exit 0
     fi
-    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]]" >&2; exit 1; }
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4]" >&2; exit 1; }
     rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"

@@ -128,7 +128,11 @@ class Evaluation:
                 report = json.loads((data.root / "runs" / run / "metrics.json").read_text())
                 path = data.root / "checkpoints" / run / "best.pt"
                 digest = vae.digest(path)
-                if digest != report["best_sha256"] or report["config"] != data.cfg:
+                # M4 adds an independent section; it must not invalidate sealed M3 runs.
+                def prior_config(cfg):
+                    return {k: v for k, v in cfg.items() if k != "hybrid_decoder"}
+
+                if digest != report["best_sha256"] or prior_config(report["config"]) != prior_config(data.cfg):
                     raise ValueError("Changed model or unfinished training")
                 saved = read_pt(path)
                 if saved["extra"]["provenance"] != data.provenance or saved["epoch"] != report["best_epoch"]:

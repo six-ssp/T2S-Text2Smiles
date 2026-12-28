@@ -73,6 +73,19 @@ def test_alignment_and_flow():
     json.dumps(flow, allow_nan=False)
 
 
+def test_m4_live_and_final(tmp_path):
+    point = dict(epoch=5, val_exact_256=.2, val_valid_256=.99, val_morgan_256=.4, val_maccs_256=.5)
+    live = dash.parse_log(json.dumps(point))
+    assert live["summary"]["exact_match"] == .2
+    assert live["latest"]["validity"] == .99
+    (tmp_path / "m4").mkdir()
+    (tmp_path / "m4/metrics.json").write_text(json.dumps(dict(history=[point], test=dict(exact_match=.3))))
+    run = dash.load_artifacts(tmp_path)["runs"]["m4"]
+    assert run["scope"] == "test" and run["summary"]["exact_match"] == .3
+    assert run["history"][0]["morgan_fts"] == .4
+    assert run["history"][0]["maccs_fts"] == .5
+
+
 def test_artifacts(tmp_path):
     def save(rel, value):
         path = tmp_path / rel

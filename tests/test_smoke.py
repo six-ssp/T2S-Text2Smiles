@@ -392,3 +392,60 @@ def test_m3_diversity_and_split_guard(monkeypatch, tmp_path):
     score = strict_score(data, ["CO"], ["CO"], torch.zeros(1, 4, 16), torch.ones(1, 64), ["C"])
     assert score["validity"] == score["exact_match"] == score["morgan_fts"] == .5
     assert score["valid_only"]["morgan_fts"] == 1 and score["novelty"] == 0
+
+
+def test_m4_rerank(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from eval_onmanifold_rerank import consensus, pick
+    groups = [["CC", "CC", "O", ""]]
+    mbr = consensus(groups)
+    torch.testing.assert_close(mbr, torch.tensor([[1/3, 1/3, 0., 0.]]))
+    cos = torch.tensor([[.1, .2, .8, 0.]])
+    ok = cos.ne(0)
+    assert pick(groups, cos, ok, mbr)[0] == ["CC"]
+    assert pick(groups, cos, ok, cos)[0] == ["O"]
+    run_script("eval_onmanifold_rerank.py", "--smoke-test")
+
+
+def test_hybrid_decoder(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_align import TinyText
+    from t2s.models import ChemicalLatentHybridDecoder
+
+    set_seed(123)
+    vae = PerceiverChemVAE(11, max_len=12, d_model=16, n_heads=2, n_enc_layers=1,
+                           n_dec_layers=2, d_ff=32, dropout=0, num_latents=3, latent_dim=4)
+    model = ChemicalLatentHybridDecoder(vae.requires_grad_(False), TinyText(16), 16, .1, 2., 1.)
+    ids = torch.tensor([[1, 2, 3], [4, 5, 0]])
+    mask = ids.ne(0)
+    z = torch.randn(2, 3, 4)
+    tgt = torch.tensor([[1, 4, 5, 2], [1, 7, 2, 0]])
+    mem, pad = model.memory(ids, mask, z)
+    assert pad.dtype == torch.bool and not pad[:, :3].any() and torch.equal(pad[:, 3:], ~mask)
+    torch.testing.assert_close(mem[:, :3], model.null_chem_mem.expand(2, -1, -1))
+    loss = model.compute_loss(ids, mask, z, tgt)
+    loss.backward()
+    assert loss.isfinite() and model.null_chem_mem.grad.norm() > 0
+    assert model.token_emb.weight.grad is not None and vae.token_emb.weight.grad is None
+    model.eval()
+    chem = model.memory(ids, mask, z)[0][:, :3]
+    torch.testing.assert_close(chem, vae.from_latent(2*z+.1)+vae.latent_pos_emb)
+    torch.testing.assert_close(model.memory(ids, mask, None)[0][:, :3], mem[:, :3])
+    greedy = model.decode_greedy(ids, mask, z, 1, 2)
+    torch.testing.assert_close(greedy, model.decode_beam(ids, mask, z, 1, 2, 1)[0][:, 0])
+    seq, scores = model.decode_beam(ids, mask, z, 1, 2)
+    assert scores.shape == (2, 5) and (scores[:, :-1] >= scores[:, 1:]).all()
+    for j in range(5):
+        tokens = seq[:, j, 1:]
+        logits = model(ids, mask, z, seq[:, j, :-1])
+        lp = logits.log_softmax(-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+        expected = (lp*tokens.ne(0)).sum(1)/tokens.ne(0).sum(1).float().pow(.6)
+        torch.testing.assert_close(scores[:, j], expected, atol=1e-5, rtol=1e-5)
+
+
+def test_hybrid_training():
+    run_script("train_hybrid_decoder.py", "--smoke-test")
+
+
+def test_hybrid_evaluation():
+    run_script("eval_hybrid.py", "--smoke-test")

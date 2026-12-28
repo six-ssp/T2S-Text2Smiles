@@ -47,10 +47,10 @@ def disk_health():
 
 
 ALIASES = {
-    "exact_match": ("val_exact_512", "val_exact", "exact"),
-    "morgan_fts": ("val_morgan_512", "val_morgan", "morgan"),
-    "maccs_fts": ("val_maccs_512", "val_maccs", "maccs"),
-    "validity": ("val_valid_512", "val_valid", "valid"),
+    "exact_match": ("val_exact_512", "val_exact_256", "val_exact", "exact"),
+    "morgan_fts": ("val_morgan_512", "val_morgan_256", "val_morgan", "morgan"),
+    "maccs_fts": ("val_maccs_512", "val_maccs_256", "val_maccs", "maccs"),
+    "validity": ("val_valid_512", "val_valid_256", "val_valid", "valid"),
     **{f"t2m_r@{k}": (f"r@{k}", f"recall@{k}", f"t2m_r{k}", f"val_t2m_r@{k}")
        for k in (1, 5, 10)},
     **{f"m2t_r@{k}": () for k in (1, 5, 10)},

@@ -51,7 +51,7 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 #disks .pill{font:12px/1.6 var(--mono);padding:3px 9px}
 .notice:not(:empty){margin-top:12px;padding:9px 14px;color:var(--gold);font-size:13px;border-left:2px solid;background:#ffb6540c;overflow-wrap:anywhere}
 .sectionhead{margin:23px 0 12px}.heading>.icon{color:var(--mint);width:19px;height:19px}
-#pipeline{display:grid;grid-template-columns:repeat(6,1fr);gap:16px}
+#pipeline{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:16px}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
 .stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
@@ -97,7 +97,7 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  .chart{padding:13px 12px 8px}.hero{font-size:17px}.tools{gap:11px}
 }
 @media(max-width:1020px){
- #pipeline{grid-template-columns:repeat(3,1fr)}.stage:nth-child(3):after{display:none}
+ #pipeline{grid-template-columns:repeat(3,1fr)}.stage:nth-child(3n):after{display:none}
  .charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart:last-child{grid-column:1/-1}
  .bottom{grid-template-columns:1fr}.tools{gap:16px}.sectionhead{align-items:flex-start}
 }
@@ -187,7 +187,8 @@ const stages = [
  ['m1_v2','M1-v2','化学空间升级',/(m1|stage1|vae).*v2/i],
  ['m2','M2','SciBERT 跨模态对齐',/m2|stage2|align/i],
  ['m3a','M3A','MLP 直接映射基线',/m3a|stage3a|mlp/i],
- ['m3b','M3B','魔改 DiT/SiT 潜流生成',/m3b|stage3b|flow/i]
+ ['m3b','M3B','魔改 DiT/SiT 潜流生成',/m3b|stage3b|flow/i],
+ ['m4','M4','化学先验与文本融合',/m4|stage4|hybrid/i]
 ];
 const stageFor = name => stages.slice().reverse().find(s=>s[3].test(name))?.[0];
 const epoch = r => r?.epoch!=null ? (r.phase||'')+r.epoch : '—';
@@ -223,7 +224,7 @@ function pipeline(){
  $('pipeline').innerHTML=stages.map(([key,id,name])=>{
    const local=runs[key], data=state.local.m0;
    const match=live && stageFor(live.name)===key;
-   const run=match?live:local, m=run?.summary||{}, p=run?.progress;
+   const run=match&&(live.running||!local)?live:local, m=run?.summary||{}, p=run?.progress;
    let status='Pending',kpi='等待训练';
    if(key==='m0' && data){
      const n=data.manifest?.['train_no_leak.jsonl']?.rows??data.splits?.train?.clean??data.train_count;
@@ -233,7 +234,7 @@ function pipeline(){
      else if(local?.complete||run.scope) status='Completed';
      else status='Snapshot';
      if(p||status==='Running') kpi='轮次 '+epoch(p||run.latest)+(p?' · '+fixed(p.batch*100/p.total_batches,0)+'%':'');
-     else if(m.exact_match!=null) kpi=pct(m.exact_match)+' 精确重建率';
+     else if(m.exact_match!=null) kpi=pct(m.exact_match)+' 精确匹配率';
      else if(m['t2m_r@1']!=null) kpi=pct(m['t2m_r@1'])+' R@1';
      else if(m.flow_loss!=null||m.loss!=null) kpi=fixed(m.flow_loss??m.loss)+' 损失';
      else kpi='轮次 '+epoch(run.latest);
@@ -279,7 +280,8 @@ function molecules(run){
 const colors=['#43dfbf','#73aaff','#ffb36b','#bc99ff','#f38fb4','#e2d66b'];
 const groups=[
  ['损失曲线',[['loss','总损失',0],['recon_loss','重建损失',1],['inv_loss','不变性损失',2],['flow_loss','流匹配损失',3]]],
- ['质量指标',[['exact_match','精确重建率',1],['morgan_fts','Morgan 指纹相似度',0],['validity','有效率',3],
+ ['质量指标',[['exact_match','精确匹配率',1],['morgan_fts','Morgan 指纹相似度',0],['validity','有效率',3],
+                     ['maccs_fts','MACCS 指纹相似度',2],
                      ['t2m_r@1','文→分 R@1',1],['t2m_r@5','文→分 R@5',0],['t2m_r@10','文→分 R@10',3],
                      ['m2t_r@1','分→文 R@1',2],['m2t_r@5','分→文 R@5',4],['m2t_r@10','分→文 R@10',5]]],
  ['潜空间与优化状态',[['mu_std','μ 标准差',3],['kl_raw','原始 KL',2],['active_dims','活跃维度',0],['lr','学习率',1]]]
@@ -385,6 +387,13 @@ function selectRun(){
 }
 function render(snapshot){
  state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs=state.local.runs;
+ // Older snapshot daemons retain raw JSON fields until their next restart.
+ for(const r of [live,runs.m4]) for(const point of r?.history||[]){
+   for(const [key,alias] of Object.entries({exact_match:'exact',morgan_fts:'morgan',maccs_fts:'maccs',validity:'valid'})){
+     const v=point['val_'+alias+'_256'];
+     if(Number.isFinite(v)){point[key]=v;if(!r.scope)r.summary[key]=v;}
+   }
+ }
  telemetry();pipeline();comparison();
  const selector=$('run'), prev=selector.value, names=Object.keys(runs);
  const options=names.map(name=>new Option('本地 · '+name,name));

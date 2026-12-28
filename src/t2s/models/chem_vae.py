@@ -214,7 +214,7 @@ class PerceiverChemVAE(nn.Module):
         }
 
     @staticmethod
-    def _increment(layer, x, memory, cache, visible):
+    def _increment(layer, x, memory, cache, visible, memory_visible=None):
         """One pre-LN decoder step. Cache self K/V and static cross K/V at inference."""
         def attend(attn, inputs, context, name, mask=None):
             width = inputs.size(-1)
@@ -239,7 +239,7 @@ class PerceiverChemVAE(nn.Module):
             return attn.out_proj(y.transpose(1, 2).reshape_as(inputs))
 
         x = x + attend(layer.self_attn, layer.norm1(x), None, "self", visible)
-        x = x + attend(layer.multihead_attn, layer.norm2(x), memory, "cross")
+        x = x + attend(layer.multihead_attn, layer.norm2(x), memory, "cross", memory_visible)
         return x + layer.linear2(layer.activation(layer.linear1(layer.norm3(x))))
 
     @torch.no_grad()
