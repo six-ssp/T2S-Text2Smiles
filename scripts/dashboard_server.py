@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -129,13 +130,66 @@ def m5_comparison(report):
     )
 
 
+def hybrid_comparison(run, report, external):
+    """Keep the ChEBI headline separate from both PCDes populations and val_256."""
+    def scores(data, *path):
+        for key in path:
+            data = data.get(key)
+            if not isinstance(data, dict):
+                return {}
+        out = metrics(data)
+        for key in ("count", "exact_count"):
+            if number(data.get(key)) is not None:
+                out[key] = number(data[key])
+        return out
+
+    def populated(rows):
+        return all("exact_match" in row for row in rows.values())
+
+    arms = ("greedy", "beam8_raw", "beam8_weighted", "beam10_raw", "beam10_weighted")
+    chebi = run["chebi"] = {
+        split: {arm: scores(report, split, arm) for arm in arms}
+        for split in ("test_len256", "test_rdkit")
+    }
+    headline = chebi["test_len256"]["beam10_weighted"]
+    if not headline:  # Older compact reports had only a flat summary.
+        headline = scores(report, "test") or scores(report, "test_len256")
+    if "exact_match" in headline:
+        run.update(summary=dict(headline, loss=run["latest"].get("loss")), scope="test_len256")
+    run["planned_epochs"] = run["latest"].get("planned_epochs", report.get("planned_epochs"))
+    run["pcdes"] = {}
+    run["complete"] = False
+    if not external:
+        return
+    pcdes = {}
+    for split in ("paired_disjoint", "all_disjoint"):
+        count = scores(external, split).get("count")
+        generation = {k: scores(external, split, "generation", k)
+                      for k in ("m4b", "greedy", "beam10_raw", "beam10_weighted")}
+        retrieval = {k: scores(external, split, "retrieval", k) for k in ("v1", "v2")}
+        if count == 0 and split == "all_disjoint":
+            generation, retrieval = {}, {}
+        elif not count or not populated(generation):
+            return
+        elif count == 1:  # No non-matching retrieval candidates.
+            retrieval = {}
+        elif not all("t2m_r@1" in r and "m2t_r@1" in r for r in retrieval.values()):
+            return
+        pcdes[split] = dict(count=count, generation=generation, retrieval=retrieval)
+    run["pcdes"] = pcdes
+    run["complete"] = all(populated(rows) for rows in chebi.values())
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
 
-    def read(path):
+    def read(path, digest=None):
         try:
-            obj = decode(path.read_bytes())
+            raw = path.read_bytes()
+            if digest is not None:
+                digest.update(raw)
+            obj = decode(raw)
             if not isinstance(obj, dict):
                 raise ValueError("expected a JSON object")
             return obj
@@ -148,14 +202,15 @@ def load_artifacts(root):
     stats = read(root / "m0/data_stats.json")
     diag = read(root / "m1_v2/v1_diag.json")
     for path in sorted(root.glob("*/metrics.json")):
-        report = read(path)
+        name = path.parent.name
+        digest = hashlib.sha256() if name == "m5_hybrid" else None
+        report = read(path, digest)
         if report is None:
             continue
         rows = report.get("history", report.get("epoch_history", []))
         history = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
         run = summarize(report, history)
         run["complete"] = not ("bests" in report and "best_sha256" not in report)
-        name = path.parent.name
         if name == "m5_align":
             comparison = run["m5"] = m5_comparison(report)
             # The aligner also writes metrics.json before the paired evaluation.
@@ -168,10 +223,15 @@ def load_artifacts(root):
             if val:
                 run["summary"].update(val)
                 run["scope"] = "val_len256"
-        elif name == "m5_hybrid" and isinstance(report.get("test_len256"), dict) and not report.get("test"):
-            test = metrics(report["test_len256"])
-            if "exact_match" in test:
-                run.update(summary=test, scope="test_len256")
+        elif name == "m5_hybrid":
+            pcdes = read(path.with_name("pcdes_zeroshot.json"))
+            if pcdes and pcdes.get("best_sha256") != report.get("best_sha256"):
+                errors.append("m5_hybrid/pcdes_zeroshot.json: checkpoint mismatch")
+                pcdes = None
+            elif pcdes and "metrics_sha256" in pcdes and pcdes["metrics_sha256"] != digest.hexdigest():
+                errors.append("m5_hybrid/pcdes_zeroshot.json: metrics mismatch")
+                pcdes = None
+            hybrid_comparison(run, report, pcdes)
         runs[name] = run
     # pull_artifacts.sh places the v1 diagnostic beside v2, not in the v1 folder.
     if diag and "m1" in runs:
@@ -181,6 +241,7 @@ def load_artifacts(root):
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
+HYBRID_PHASE = re.compile(r"\bphase=(broad|deep)\b")
 FIELD = re.compile(r"([\w@]+)=([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
 PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
 
@@ -198,12 +259,17 @@ def parse_log(lines, phase=None):
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
                 continue
+            if row.get("phase") and row["phase"] != phase:
+                phase, planned, progress = row["phase"], None, None
+            planned = row.get("planned_epochs", planned)
+            if (isinstance(row.get("leaders"), dict) and "epoch" not in row
+                    and isinstance(row["leaders"].get("deep"), dict)):
+                final.update(best_epoch=row["leaders"]["deep"].get("epoch"))
+                progress = None
+                continue
             if "epoch" in row or "global_step" in row or "step" in row:
-                if row.get("phase") and row["phase"] != phase:
-                    phase, planned = row["phase"], None
                 if phase:
                     row.setdefault("phase", phase)
-                planned = row.get("planned_epochs", planned)
                 history.append(row)
                 progress = None
             elif metrics(row) or "failures" in row or isinstance(row.get("samples"), list):
@@ -216,6 +282,9 @@ def parse_log(lines, phase=None):
             planned = int(header[2]) if header[2] else None
         batch = PROGRESS.search(line)
         if batch:
+            label = HYBRID_PHASE.search(line)
+            if label and label[1] != phase:
+                phase, planned = label[1], None
             progress = {k: number(v) for k, v in FIELD.findall(line)}
             progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
                             phase=phase)
@@ -268,6 +337,8 @@ def parse_remote(output):
     tail = sections["TAIL"].splitlines()
     # grep and tail overlap: only use the latter to recover an unfinished batch.
     run["progress"] = parse_log(tail, run["phase"])["progress"]
+    if run["progress"] and run["progress"]["phase"] != run["phase"]:
+        run.update(phase=run["progress"]["phase"], planned_epochs=None)
     run["name"] = Path(active_log).stem
     run["running"] = run["name"] in sessions
     return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log,

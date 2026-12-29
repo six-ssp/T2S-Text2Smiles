@@ -137,6 +137,78 @@ def test_m5_hybrid_independent_of_alignment(tmp_path):
     assert runs["m5_hybrid"]["summary"]["exact_match"] == .2
 
 
+def test_hybrid_v2_phase_local_progress():
+    rows = [
+        '{"phase":"broad","epoch":1,"loss":0.8,"planned_epochs":2,"val_exact_256":0.04}',
+        '{"phase":"broad","epoch":2,"loss":0.7,"planned_epochs":2,"val_exact_256":0.08}',
+        '{"phase":"deep","planned_epochs":45}',
+        'phase=deep epoch=1 batch=100/204 loss=0.54',
+    ]
+    run = dash.parse_log(rows)
+    assert run["phase"] == "deep" and run["planned_epochs"] == 45
+    assert run["progress"]["phase"] == "deep" and run["progress"]["epoch"] == 1
+    assert run["summary"]["eval_phase"] == "broad" and run["summary"]["exact_match"] == .08
+    assert dash.parse_log(rows[-1])["progress"]["phase"] == "deep"
+    rows.append('{"phase":"deep","epoch":1,"loss":0.54,"val_morgan_256":0.45,"amp_skips":1}')
+    rows.append('{"leaders":{"deep":{"epoch":1}},"global_step":2468}')
+    run = dash.parse_log(rows)
+    assert not run["progress"] and run["best_epoch"] == 1
+    assert [(r["phase"], r["epoch"]) for r in run["history"]] == [("broad", 1), ("broad", 2), ("deep", 1)]
+    assert run["latest"]["morgan_fts"] == .45 and run["latest"]["amp_skips"] == 1
+
+
+def test_hybrid_v2_benchmark_scopes(tmp_path):
+    folder = tmp_path / "m5_hybrid"
+    folder.mkdir()
+    path, external = folder / "metrics.json", folder / "pcdes_zeroshot.json"
+    history = [dict(phase="broad", epoch=1, val_exact_256=.03, planned_epochs=2),
+               dict(phase="deep", epoch=1, val_exact_256=.07, loss=.65, planned_epochs=45)]
+    report = dict(history=history, best_epoch=1, best_sha256="abc")
+    path.write_text(json.dumps(report))
+
+    def load():
+        return dash.load_artifacts(tmp_path)["runs"]["m5_hybrid"]
+
+    run = load()
+    assert not run["complete"] and run["summary"]["exact_match"] == .07
+    assert run["planned_epochs"] == 45 and run["latest"]["phase"] == "deep"
+    for scope, n in (("test_len256", 3273), ("test_rdkit", 3300)):
+        report[scope] = {arm: dict(count=n, exact_count=i, exact_match=i/n)
+                         for i, arm in enumerate(("greedy", "beam8_raw", "beam8_weighted",
+                                                  "beam10_raw", "beam10_weighted"))}
+    report["test"] = report["test_len256"]["beam10_weighted"]
+    path.write_text(json.dumps(report))
+    run = load()
+    assert not run["complete"] and not run["pcdes"]
+    assert run["scope"] == "test_len256" and run["summary"]["exact_match"] == 4/3273
+    assert run["chebi"]["test_rdkit"]["beam10_weighted"]["exact_match"] == 4/3300
+    assert run["summary"]["loss"] == .65
+
+    def pcdes(n):
+        retrieval = {v: {f"{direction}_r@{k}": k/n for direction in ("t2m", "m2t") for k in (1, 5, 10)}
+                     for v in ("v1", "v2")}
+        generation = {k: dict(count=n, exact_match=1/n, morgan_fts=.25)
+                      for k in ("m4b", "greedy", "beam10_raw", "beam10_weighted")}
+        return dict(count=n, retrieval=retrieval, generation=generation)
+
+    benchmark = dict(best_sha256="abc", paired_disjoint=pcdes(100), all_disjoint=pcdes(80))
+    external.write_text(json.dumps(benchmark))
+    run = load()
+    assert run["complete"] and run["summary"]["exact_match"] == 4/3273
+    assert run["pcdes"]["paired_disjoint"]["generation"]["m4b"]["exact_match"] == .01
+    assert run["pcdes"]["all_disjoint"]["retrieval"]["v2"]["m2t_r@10"] == .125
+    benchmark["all_disjoint"] = dict(count=0, retrieval={}, generation={})
+    external.write_text(json.dumps(benchmark))
+    assert load()["complete"] and not load()["pcdes"]["all_disjoint"]["generation"]
+    benchmark["best_sha256"] = "wrong-checkpoint"
+    external.write_text(json.dumps(benchmark))
+    assert not load()["pcdes"] and not load()["complete"]
+    assert "checkpoint mismatch" in dash.load_artifacts(tmp_path)["errors"][0]
+    benchmark.update(best_sha256="abc", metrics_sha256="wrong-report")
+    external.write_text(json.dumps(benchmark))
+    assert not load()["pcdes"] and "metrics mismatch" in dash.load_artifacts(tmp_path)["errors"][0]
+
+
 def test_artifacts(tmp_path):
     def save(rel, value):
         path = tmp_path / rel
@@ -316,6 +388,9 @@ def test_offline_http(tmp_path, monkeypatch):
                           "精确重建率 (Exact Match)", "指纹相似度 (Morgan FTS)",
                           "M5-1 · 难负样本对齐评估", "Stage 2 v2 · 双向检索", "M4-B · Beam=8 重排",
                           "v2 固定权重", "v2 验证集调权", "Stage 3A · MLP 直接映射", "MSE ↓",
+                          "M5-2 · Hybrid v2 混合解码", "混合预训练", "ChEBI-20 微调",
+                          "ChEBI-20 · Beam=10 三信号加权", "PCDes · 外部零样本生成",
+                          "PCDes · 外部零样本检索", "PCDes · 再排除无标签预训练集",
                           "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html

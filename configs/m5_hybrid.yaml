@@ -1,0 +1,32 @@
+# M5-2 only; the archived alignment checkpoint and earlier configs stay immutable.
+freeze_text_layers: 0
+checkpoint_threshold_mib: 12288
+batch_size: 64
+grad_accum: 2
+grad_clip: 1.0
+label_smoothing: 0.03
+chem_drop_prob: 0.15
+ema_decay: 0.999
+warmup_fraction: 0.05
+weight_decay: 0.01
+beam_size: 10
+length_penalty: 0.6
+phases:
+  broad:
+    epochs: 3
+    slow_epoch_seconds: 1500
+    slow_epochs: 2
+    eval_every: 1
+    lr_text: 3.5e-5
+    min_lr_text: 1.0e-5
+    lr_dec: 3.0e-4
+    min_lr_dec: 5.0e-5
+  deep:
+    epochs: 45
+    budget_seconds: 6600
+    min_epochs: 35
+    eval_every: 5
+    lr_text: 2.5e-5
+    min_lr_text: 1.0e-6
+    lr_dec: 2.0e-4
+    min_lr_dec: 5.0e-6

@@ -11,35 +11,37 @@
 ![Zero-leakage ChEBI-20 by InChIKey](https://img.shields.io/badge/ChEBI--20-Zero--Leakage_by_InChIKey-126B83?style=flat-square)
 ![License not specified](https://img.shields.io/badge/License-not_specified-64748B?style=flat-square)
 
-[Results](docs/RESULTS.md) · [Design](docs/DESIGN.md) · [Dashboard](#live-monitoring-dashboard) · [Reproduction](#reproducing-each-stage)
+[Results](docs/RESULTS.md) · [PCDes](docs/RESULTS.md#pcdes--external-zero-shot-transfer) · [Design](docs/DESIGN.md) · [Dashboard](#live-monitoring-dashboard) · [Reproduction](#reproducing-each-stage)
 
 </div>
 
 ## Key Findings
 
-- **526/3,273 exact matches (16.07%)** on eligible ChEBI-20 test prompts. With the same eight hybrid beams per prompt, the v2 aligner recovered **22 more** exact matches than v1 and **47 more** than likelihood alone.
-- **Retrieval:** the hard-negative aligner raised text→molecule Recall@10 from **93.55% to 95.36%** across the full 3,273-way test pool.
-- **Candidate selection:** on the same eight Flow draws per test prompt, scoring decoded molecules instead of predicted latents raised exact matches from **100 to 166**.
-- **Reconstruction:** the frozen ChemVAE recovered **88.64%** of 3,274 validation molecules from 32 × 24 latent coordinates.
+- **ChEBI-20:** weighted Beam=10 recovered **809/3,273 (24.72%)** eligible test structures, up from 526 (16.07%) with M4-B and the v2 scorer. The top-eight prefix recovered **811**; using all ten slightly improved FCD instead.
+- **External transfer:** on 583 filtered PCDes test prompts, weighted exact recovery rose from **3 to 10**. Text→molecule Recall@1 rose from **16.81% to 26.42%**. Both models used their ChEBI validation weights without retuning.
+- **Chemical memory:** keeping the predicted prior recovered 122 rather than 117 references on 512 ChEBI validation prompts. The same hybrid matched **2/8** hand-written descriptions, down from 3/8 for M4-B.
 
 ## Architecture Overview
 
 ```mermaid
 flowchart LR
-    V["Stage 1 · ChemVAE<br/>Perceiver · 32 × 24<br/>88.64% exact (val)"]
-    A["Stage 2 · Pure SciBERT<br/>Hard-negative aligner<br/>PubChemSTM + ChEBI-20"]
-    P["Stage 3 · Chemical priors<br/>MLP v1 / MLP v2<br/>Rectified Flow"]
-    H["Stage 4 · Dual memory<br/>Hybrid decoder<br/>32 z_chem + SciBERT tokens"]
-    R["Post-decode · Reranking<br/>On-manifold cosine + MBR<br/>+ beam log probability"]
-    V --> A --> P
-    P -->|"MLP v1"| H
-    H -->|"Beam = 8"| R
-    P -.->|"Flow × 8 · two signals"| R
-    A -.->|"v1 / v2 scoring"| R
+    V["M1 · ChemVAE<br/>Phase A EMA"]
+    A["M5-1 · SciBERT v2<br/>Frozen alignment"]
+    P["Frozen MLP v2<br/>32 × 24 prior"]
+    T["SciBERT copy<br/>12 trainable layers"]
+    H["M5-2 · Hybrid v2<br/>Chemical + token memory"]
+    R["Beam = 10<br/>Log likelihood + cosine + MBR"]
+    V -->|"decoder init"| H
+    A -->|"pooled text"| P -->|"32 slots"| H
+    A -->|"initialize"| T -->|"tokens"| H
+    H --> R
+    V -.->|"re-encode"| R
+    A -.->|"frozen scorer"| R
+    R -->|"ChEBI validation weights"| E["ChEBI test<br/>PCDes transfer"]
     classDef learned fill:#eaf3ff,stroke:#3876a1,color:#163956
     classDef decode fill:#e2f5ee,stroke:#27846d,color:#134c3d
-    class V,A,P learned
-    class H,R decode
+    class V,A,P,T learned
+    class H,R,E decode
 ```
 
 ### Architecture & Key Design Choices
@@ -48,7 +50,9 @@ flowchart LR
 
 **Score the decoded molecule.** The M4-B decoder reads a predicted chemical prior and the original description at each step. Its ranker combines length-normalized log probability, cosine after re-encoding the molecule, and minimum Bayes risk (MBR) consensus by Morgan similarity. M5-1 changes the ranker, **not** the decoder, MLP v1 prior or eight candidates.
 
-## Benchmark Progression · M0 → M5-1
+**Adapt the decoder without moving its scorer.** M5-2 trains a separate copy of all 12 SciBERT layers with the decoder, first on PubChemSTM and ChEBI-20, then on ChEBI-20 alone. The original aligner and MLP remain frozen. Only the text determines the chemical prior; the reference molecule never enters the decoder.
+
+## Benchmark Progression · M0 → M5-2
 
 **Data and reconstruction** · M0 retained **26,252** training rows after excluding 147 with held-out InChIKeys; 26,015 fit the length budget. M5-1 added **120,000** PubChemSTM pairs with zero InChIKey or CID overlap across all three ChEBI splits. These checks do not cover every paper in SciBERT pretraining.
 
@@ -80,24 +84,39 @@ flowchart LR
 | M4-B | Hybrid · greedy | Test | 430 (13.14%) | 0.5378 | 0.8750 |
 | M4-B | Hybrid · Beam=8 | Test | 479 (14.63%) | 0.5851 | 0.6035 |
 | M4-B | Beam=8 · v1 reranking | Test | 504 (15.40%) | 0.5953 | 0.5737 |
-| M5-1 | **Beam=8 · v2 reranking** | Test | **526 (16.07%)** | **0.5994** | **0.5712** |
+| M5-1 | M4-B Beam=8 · v2 reranking | Test | 526 (16.07%) | 0.5994 | 0.5712 |
+| M5-2 | Hybrid v2 · greedy | Test | 725 (22.15%) | 0.6039 | 0.7229 |
+| M5-2 | Beam=10 · raw (also top-8 raw) | Test | 765 (23.37%) | 0.6453 | 0.5242 |
+| M5-2 | Top-8 prefix · v2 reranking | Test | **811 (24.78%)** | **0.6592** | 0.4860 |
+| M5-2 | Beam=10 · v2 reranking | Test | 809 (24.72%) | 0.6591 | **0.4836** |
 
-Retuning on 512 validation prompts selected the original M4 weights, so both v2 arms give the same result. Weighted Flow retained higher novelty than the hybrid (**91.45%** vs **61.16%** with v1 and **61.72%** with v2), measured against ChEBI training strings.
+Three broad epochs mixed 120,000 PubChemSTM pairs with 26,015 ChEBI pairs. The deep phase ran 41 ChEBI-only epochs within its 110-minute budget. The epoch-35 EMA won on validation. On the first 512 eligible validation prompts, both candidate sets selected **0.25 × normalized log probability + 1 × cosine + 0.10 × Morgan consensus**. The top-eight prefix and all ten candidates share a search, not two independent runs.
 
-> **Scope.** Val = `val_len256` (3,274); Test = `test_len256` (3,273). The full `test_rdkit` adds 27 empty predictions: weighted M4-B scores **504/3,300 (15.27%)**. M4 and M5-1 reuse the M3 test set for paired comparisons, not as a new holdout. [Full metrics, selection rules and ablations →](docs/RESULTS.md)
+> **Scope.** Val = `val_len256` (3,274); Test = `test_len256` (3,273). With 27 exclusions counted as failures, weighted Beam=10 scores **809/3,300 (24.52%)**. ChEBI test was reused across stages; it is not an unseen holdout. [Full progression, ablations and selection rules →](docs/RESULTS.md)
+
+## PCDes · External Zero-Shot Benchmark
+
+We used the [official KV-PLM test indices](https://github.com/thunlp/KV-PLM/blob/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret/sci_preprocess.py#L32-L41), with one released paragraph per structure. From 3,000 rows, **583** passed the length, vocabulary, structure and deduplication checks with no InChIKey overlap against PubChemSTM or any ChEBI split. Removing 13 structures seen in unlabeled Stage-1 training left **570**. These checks do not cover SciBERT pretraining.
+
+| PCDes subset | N | M4-B exact | M5-2 exact | M4-B Morgan | M5-2 Morgan |
+|:--|--:|--:|--:|--:|--:|
+| Paired-disjoint | 583 | 3 (0.51%) | 10 (1.72%) | 0.2392 | 0.2709 |
+| All-disjoint | 570 | 3 (0.53%) | 10 (1.75%) | 0.2394 | 0.2714 |
+
+M4-B uses its locked v1 Beam=8 rule; M5-2 uses its locked v2 Beam=10 rule. On the 583 prompts, v2 text→molecule R@1/5/10 was **26.42 / 49.91 / 60.72%**, versus 16.81 / 37.22 / 49.06% for v1. Both generation BLEU scores fell despite higher exact and Morgan scores. [Source hashes, bidirectional retrieval and all generation arms →](docs/RESULTS.md#pcdes--external-zero-shot-transfer)
 
 ## Zero-Shot Molecule Showcase
 
-Four of eight hand-written prompts, decoded by weighted M4-B Beam=8. “Zero-shot” means no worked examples in the prompt, not verified absence of the structures from pretraining. The hybrid matched **three of eight** descriptions.
+Four of the eight original prompts, with no worked examples. The same two structures were correct under both rules, but M5-2 lost the glucoside match. These examples are separate from PCDes; they were not screened for training overlap.
 
-| Prompt target | Generated SMILES | Structural check |
-|:--|:--|:--|
-| Aspirin | `CC(=O)Oc1ccccc1C(=O)O` | ✓ Exact |
-| 3-Fluoropyridine | `Fc1cccnc1` | ✓ Exact |
-| Methyl β-D-glucoside | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | ✓ Exact stereochemistry |
-| Palmitic acid | `CCCCCCCCCCCCCCCCC(=O)O` | ✗ C17 instead of C16 |
+| Target | M4-B · weighted Beam=8 | M5-2 · weighted Beam=10 | Check |
+|:--|:--|:--|:--|
+| 3-Fluoropyridine | `Fc1cccnc1` | `Fc1cccnc1` | Both exact |
+| Aspirin | `CC(=O)Oc1ccccc1C(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` | Both exact |
+| Methyl β-D-glucoside | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | `COC[C@H]1O[C@@H](O)[C@H](O)[C@@H](OC)[C@@H]1O` | Only M4-B exact |
+| Palmitic acid | `CCCCCCCCCCCCCCCCC(=O)O` | `CCCCCCCCCCCCCCCCCC(=O)O` | C17 and C18, not C16 |
 
-The C17 acid scored 0.8873 cosine despite its extra carbon. [All eight probes and reference checks →](docs/RESULTS.md#eight-hand-written-probes)
+The C18 acid has Morgan similarity 1.0000 to the C16 target. Exact match detects the extra carbons. [All eight prompts, stereo checks and cosine scores →](docs/RESULTS.md#m5-2-probe-comparison)
 
 ## Live Monitoring Dashboard
 
@@ -113,7 +132,7 @@ python scripts/dashboard_server.py --port 8765 --poll-interval 45 --write-snapsh
 
 ```text
 T2S-Text2Smiles/
-├── configs/           default_t4.yaml · smoke_cpu.yaml · m5_align.yaml
+├── configs/           default_t4.yaml · smoke_cpu.yaml · m5_align.yaml · m5_hybrid.yaml
 ├── src/t2s/
 │   ├── models/        ChemVAE · alignment · flow_prior · hybrid_decoder
 │   ├── data/          SMILES and SELFIES tokenizers
@@ -122,7 +141,8 @@ T2S-Text2Smiles/
 │   ├── colab_job.sh   Source sync · tmux · verified artifact transfers
 │   ├── dashboard_server.py
 │   ├── prepare_pubchemstm.py · m5_negatives.py · m5_beams.py
-│   └── train_align_v2.py · cache_latents_v2.py · train_mlp_baseline.py · eval_m5.py
+│   ├── train_align_v2.py · cache_latents_v2.py · train_mlp_baseline.py · eval_m5.py
+│   └── train_hybrid_v2.py · eval_hybrid_v2.py · eval_pcdes_zeroshot.py
 ├── dashboard/         Simplified Chinese monitoring UI
 ├── docs/              Design · stage reports · RESULTS.md
 ├── tests/             Offline smoke tests and regression checks
@@ -470,5 +490,43 @@ cosine means allow reduction noise. If a later step fails, restart at that
 step, not at the export of an already verified cache. Final evaluation refuses a second test.
 The allowlisted pull verifies both checkpoint hashes and writes only
 `best.pt`, `mlp_v2_best.pt`, and `metrics.json` under `E:\t2s_artifacts\m5_align`.
+
+</details>
+
+<details><summary><strong>M5-2 · Hybrid v2, paired Beam=10 and external PCDes transfer</strong></summary>
+
+Use the original M5-1 workspace, including its four compact shards, the M4-B
+test bank and the matching reports. The trainer checks the archived
+[M5-1 report digest](docs/RESULTS.md#stage-3a--pooled-mlp-validation);
+a different scientific run is not a replay of these weights. The
+[overlay](configs/m5_hybrid.yaml) does not edit earlier configs.
+
+Run the Windows smoke and full suites above before syncing. In WSL, check
+the dashboard after each command. Keep **one** SSH poller. The preflight
+should show the existing T4, a healthy SSD workspace and no other GPU job.
+
+```bash
+bash scripts/colab_job.sh m52_preflight 'df -h /content; uptime; nvidia-smi; ls -lh "$WORK_ROOT/latent_cache_v2"'
+bash scripts/colab_job.sh m52_tests 'OMP_NUM_THREADS=2 pytest -v --basetemp="$WORK_ROOT/.pytest_tmp"'
+bash scripts/colab_job.sh m52_pcdes_prepare 'python scripts/eval_pcdes_zeroshot.py --prepare-stage1 --workers 2'
+bash scripts/colab_job.sh stage5_hybrid_v2 'export OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1; python scripts/train_hybrid_v2.py --auto-resume && python scripts/eval_hybrid_v2.py && python scripts/eval_pcdes_zeroshot.py'
+bash scripts/colab_job.sh pull m5_hybrid
+```
+
+Preparation stages the two [KV-PLM source files](https://github.com/thunlp/KV-PLM/tree/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret)
+on Colab. If the M1 unlabeled corpus is missing, it reconstructs the exclusion
+set under `data/pcdes` and requires the original SHA-256 before use. No
+PCDes scores enter training or weight selection.
+
+Resume from the last complete epoch with `--auto-resume`. Keep both phase
+leaders and `latest.pt` on Colab. Deep training starts with the broad EMA
+but fresh optimizer, loss scaler, schedule and EMA. The evaluator locks
+separate 8- and 10-candidate rules in `runs/stage5_hybrid_v2/weights.json`
+before opening ChEBI test prompts. Both widths use one Beam=10 search.
+PCDes reuses the M4-B Beam=8 and M5-2 Beam=10 validation rules. If only
+PCDes needs resuming, run just `python scripts/eval_pcdes_zeroshot.py`
+via `colab_job.sh`; both evaluations refuse to replace completed results.
+The verified pull publishes only `hybrid_v2_best.pt`, `metrics.json` and
+`pcdes_zeroshot.json` under `E:\t2s_artifacts\m5_hybrid`.
 
 </details>

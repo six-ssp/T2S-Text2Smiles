@@ -1,21 +1,23 @@
-# ChEBI-20 · From aligned latents to hybrid generation
+# Text-guided molecule generation · ChEBI-20 and PCDes
 
-**Which change helped?** Holding the eight Flow draws fixed and scoring
-decoded structures recovered 166 rather than 100 exact matches on 3,273
-eligible test prompts. Doubling the validation bank from 8 to 16 increased
-coverage, but recovered no additional exact matches in aggregate.
-On those test prompts the hybrid recovered 430 with greedy decoding,
-479 with raw beam search and 504 (15.40%) with three-signal reranking.
-Replacing the aligner on those same beams raised the count to **526
-(16.07%)**. Retuning the weights on validation made no further change.
-The largest increase was from changing the decoder, not increasing N.
-Relative to raw Beam=8, reranking added 25 matches and improved Morgan
-by .0102. Relative to M4-A, however, novelty fell from 91.45% to 61.16%.
-Use M4-A as a higher-novelty comparison, not as the leading exact-match model.
+The prespecified M5-2 rule recovered **809/3,273 (24.72%)** ChEBI-20
+references, up from 526/3,273 with M4-B and the same v2 scorer. Greedy
+decoding alone recovered 725. Reranking the first eight of ten beams
+recovered **811**, two more than using all ten. The wider rule had the
+lower FCD (0.4836 vs 0.4860); the test results did not change which rule
+we transferred to PCDes.
 
-M4 and M5-1 reuse the previously reported M3 test set. This is a paired comparison,
-**not a new unseen holdout**. Model selection used validation only. Results
-are from one run; no claim of statistical significance is made.
+On **583 external PCDes prompts**, exact recovery rose from 3 (M4-B)
+to 10 (M5-2). The same counts held on the 570 structures also absent
+from the Stage-1 unlabeled corpus. These low absolute rates contrast
+with the ChEBI result. The eight hand-written prompts also show a
+regression: three exact matches fell to two.
+
+M4, M5-1 and M5-2 reuse the M3 ChEBI test set for paired comparisons.
+It is **not an unseen holdout**. Selection used validation only.
+[Training and selection](#m5-2--hybrid-v2) · [External benchmark](#pcdes--external-zero-shot-transfer)
+· [Probe comparison](#m5-2-probe-comparison). Results are from one run;
+no claim of statistical significance is made.
 
 ## What each stage measures
 
@@ -38,6 +40,11 @@ are from one run; no claim of statistical significance is made.
 | M5-1 aligner v2 | Retrieval · test 3,273 | 63.95% T→M R@1 | 64.93% M→T R@1 | Paired-row retrieval |
 | M5-1 MLP v2 | Generation · val 3,274 | 64 (1.95%) | 0.3134 Morgan | 2.6349 FCD |
 | M5-1 M4-B beam 8 · v2 reranker | Generation · test 3,273 | 526 (16.07%) | 0.5994 Morgan | 0.5712 FCD |
+| M5-2 Hybrid v2 · greedy | Generation · test 3,273 | 725 (22.15%) | 0.6039 Morgan | 0.7229 FCD |
+| M5-2 Hybrid v2 · top-8 weighted | Generation · test 3,273 | 811 (24.78%) | 0.6592 Morgan | 0.4860 FCD |
+| M5-2 Hybrid v2 · Beam=10 weighted | Generation · test 3,273 | 809 (24.72%) | 0.6591 Morgan | 0.4836 FCD |
+| M4-B · Beam=8 weighted | PCDes · 583 | 3 (0.51%) | 0.2392 Morgan | 5.3033 FCD |
+| M5-2 Hybrid v2 · Beam=10 weighted | PCDes · 583 | 10 (1.72%) | 0.2709 Morgan | 5.1697 FCD |
 
 M0 removed 147 rows from 26,399 convertible training examples.
 The 79 validation and 68 test InChIKey overlaps fell to zero. The
@@ -54,6 +61,10 @@ has a finite list containing the answer; generation does not.
 Exact is count (rate). MACCS, RDK and Morgan are Tanimoto similarities.
 Edit and FCD are lower-is-better. Cos is the **post-decode** re-encoded
 alignment for every row of this table, not [M3's latent cosine](M3_RESULTS.md).
+Cos uses the frozen v2 aligner for the M4-B v2 and M5-2 rows only; cosine
+magnitudes across different aligners are not directly comparable. The
+M5-2 Beam=8 rows use a prefix of the Beam=10 bank. The earlier M4-B
+rows use a standalone width-eight search.
 
 ### test_len256 · 3,273 prompts
 
@@ -66,6 +77,12 @@ alignment for every row of this table, not [M3's latent cosine](M3_RESULTS.md).
 | M4-B greedy | 430 (13.14%) | 99.91% | 96.30% | 66.81% | 0.8233 | 0.7535 | 22.4125 | 0.7915 | 0.6504 | 0.5378 | 0.8750 | 0.8385 |
 | M4-B beam 8 raw | 479 (14.63%) | 99.91% | 93.67% | 57.13% | 0.8484 | 0.7877 | 20.0089 | 0.8191 | 0.6901 | 0.5851 | 0.6035 | 0.8532 |
 | M4-B beam 8 weighted | 504 (15.40%) | 100.00% | 94.56% | 61.16% | 0.8646 | 0.8027 | 19.8668 | 0.8276 | 0.7003 | 0.5953 | 0.5737 | 0.8805 |
+| M4-B · Beam=8 + v2 | 526 (16.07%) | 100.00% | 95.05% | 61.72% | 0.8665 | 0.8043 | 19.6969 | 0.8318 | 0.7051 | 0.5994 | 0.5712 | 0.8160 |
+| M5-2 · Greedy | 725 (22.15%) | 99.91% | 97.65% | 73.35% | 0.8489 | 0.7895 | 19.2780 | 0.8302 | 0.7046 | 0.6039 | 0.7229 | 0.7905 |
+| M5-2 · Beam=8 raw | 765 (23.37%) | 100.00% | 96.61% | 67.52% | 0.8712 | 0.8195 | 17.0422 | 0.8543 | 0.7394 | 0.6453 | 0.5242 | 0.8011 |
+| M5-2 · Beam=8 weighted | 811 (24.78%) | 100.00% | 96.98% | 69.53% | 0.8879 | 0.8366 | 16.2521 | 0.8667 | 0.7524 | 0.6592 | 0.4860 | 0.8284 |
+| M5-2 · Beam=10 raw | 765 (23.37%) | 100.00% | 96.61% | 67.52% | 0.8712 | 0.8195 | 17.0422 | 0.8543 | 0.7394 | 0.6453 | 0.5242 | 0.8011 |
+| M5-2 · Beam=10 weighted | 809 (24.72%) | 100.00% | 97.01% | 69.39% | 0.8893 | 0.8378 | 16.2655 | 0.8664 | 0.7530 | 0.6591 | 0.4836 | 0.8292 |
 
 ### test_rdkit · 3,300 prompts
 
@@ -78,6 +95,12 @@ alignment for every row of this table, not [M3's latent cosine](M3_RESULTS.md).
 | M4-B greedy | 430 (13.03%) | 99.09% | 96.30% | 66.81% | 0.7645 | 0.6997 | 27.0870 | 0.7851 | 0.6450 | 0.5334 | 0.8960 | 0.8316 |
 | M4-B beam 8 raw | 479 (14.52%) | 99.09% | 93.67% | 57.13% | 0.7884 | 0.7320 | 24.7030 | 0.8124 | 0.6844 | 0.5804 | 0.6279 | 0.8462 |
 | M4-B beam 8 weighted | 504 (15.27%) | 99.18% | 94.56% | 61.16% | 0.8047 | 0.7472 | 24.5621 | 0.8209 | 0.6946 | 0.5904 | 0.5924 | 0.8733 |
+| M4-B · Beam=8 + v2 | 526 (15.94%) | 99.18% | 95.05% | 61.72% | 0.8067 | 0.7487 | 24.3936 | 0.8250 | 0.6994 | 0.5945 | 0.5893 | 0.8093 |
+| M5-2 · Greedy | 725 (21.97%) | 99.09% | 97.65% | 73.35% | 0.7887 | 0.7335 | 23.9782 | 0.8234 | 0.6988 | 0.5989 | 0.7345 | 0.7840 |
+| M5-2 · Beam=8 raw | 765 (23.18%) | 99.18% | 96.61% | 67.52% | 0.8100 | 0.7619 | 21.7606 | 0.8473 | 0.7334 | 0.6400 | 0.5444 | 0.7945 |
+| M5-2 · Beam=8 weighted | 811 (24.58%) | 99.18% | 96.98% | 69.53% | 0.8266 | 0.7789 | 20.9770 | 0.8597 | 0.7463 | 0.6538 | 0.5011 | 0.8217 |
+| M5-2 · Beam=10 raw | 765 (23.18%) | 99.18% | 96.61% | 67.52% | 0.8100 | 0.7619 | 21.7606 | 0.8473 | 0.7334 | 0.6400 | 0.5444 | 0.7945 |
+| M5-2 · Beam=10 weighted | 809 (24.52%) | 99.18% | 97.01% | 69.39% | 0.8280 | 0.7801 | 20.9903 | 0.8593 | 0.7468 | 0.6537 | 0.4983 | 0.8224 |
 
 Both scopes share identical eligible outputs. The full benchmark adds
 one failed SELFIES conversion and 26 overlength targets as empty predictions.
@@ -263,7 +286,9 @@ points)**. Among 1,117 test prompts with the reference and a scorable
 different-key alternative, the reference beat all such alternatives by
 cosine alone 26.32% → 28.11% of the time. The corresponding validation
 rates were 23.66% → 30.11% (186 prompts). These are diagnostics, not
-selection inputs. No new `test_rdkit` score was computed for v2.
+selection inputs. M5-1 did not evaluate `test_rdkit` for v2. M5-2
+replayed that sealed bank, verified the 3,273 scores against the archive
+and added the 3,300 denominator without modifying the M5-1 report.
 
 ### Stage 3A · pooled MLP validation
 
@@ -300,6 +325,222 @@ report, and the report hash matches the Colab evaluation log.
 | `best.pt` | `d0ff70e9f7ec740453ad27cfbbde3481b028fcee5a0ef7bd09a3d45adcd7fe32` |
 | `mlp_v2_best.pt` | `06c9d3f851766e25979131daf17634440992842e3ac58c73e533502e7495c66d` |
 | `metrics.json` | `f164aa9b4293f0d1fa8d63c92d347cb81de377f5f4d79d9beeb8ede9ab20277e` |
+
+## M5-2 · Hybrid v2
+
+### Training and selection
+
+The [training overlay](../configs/m5_hybrid.yaml) uses the M1 Phase A
+decoder, the v2 SciBERT initialization and a frozen MLP v2. All 12 layers
+of the decoder's SciBERT copy were trainable, not its pooler. The frozen
+v2 text embeddings fed the MLP; its 32 × 24 predictions stayed in FP16
+on the CPU between batches. No reference posterior was an input to the
+hybrid. Training used canonical SELFIES, length buckets, 15% chemical
+memory dropout, 0.03 label smoothing, AdamW (weight decay 0.01), 64 × 2
+accumulation, FP16 AMP with loss scaling, gradient clipping at 1 and
+an EMA decay of 0.999.
+
+| Phase | Epochs | Pairs/epoch | Best epoch | Best exact / 256 | Best Morgan | Elapsed (min) | Peak MiB | AMP skips |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| broad | 3 | 146,015 | 3 | 19 | 0.4576 | 32.4 | 10916 | 0 |
+| deep | 41 | 26,015 | 35 | 57 | 0.6132 | 109.6 | 10857 | 0 |
+
+Broad training combined 120,000 PubChemSTM pairs and one copy of 26,015
+eligible ChEBI training rows per epoch. Epoch 1 took 608.8 s, below the
+1,500 s threshold for cutting a broad epoch. The deep phase took the best
+broad EMA and reset the optimizer, scaler, EMA and schedule. Both schedules
+used 5% warmup and cosine decay. Text / decoder learning rates were
+3.5e−5 → 1e−5 / 3e−4 → 5e−5 in broad training and
+2.5e−5 → 1e−6 / 2e−4 → 5e−6 in deep training.
+
+The 6,600 s deep-phase budget reduced the 45-epoch target to **41**
+(floor 35). Validation used the first 256 eligible rows, maximizing
+greedy exact, then Morgan. Epoch 35 beat epochs 40 and 41 despite
+higher training loss. The T4 completed 11,787 updates in **8,554.2 s**
+(142.6 min) including setup, validation and saves. Phase clocks run through
+the last validation, excluding the final resume write. Peak allocated
+training memory stayed below 12,288 MiB, so SciBERT gradient checkpointing
+remained off. The following times are training seconds only.
+
+| Phase | Epoch | Train loss | Exact / 256 | Morgan | MACCS | Valid | Time (s) | Peak MiB |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| broad | 1 | 0.9936 | 6 | 0.3845 | 0.7017 | 100.00% | 608.8 | 10850 |
+| broad | 2 | 0.8544 | 16 | 0.4449 | 0.7437 | 100.00% | 643.9 | 10873 |
+| broad | 3 | 0.7912 | 19 | 0.4576 | 0.7590 | 100.00% | 646.8 | 10916 |
+| deep | 1 | 0.5883 | 21 | 0.4616 | 0.7606 | 100.00% | 151.5 | 10644 |
+| deep | 5 | 0.5220 | 24 | 0.4733 | 0.7667 | 100.00% | 153.1 | 10851 |
+| deep | 10 | 0.4553 | 34 | 0.5178 | 0.7834 | 100.00% | 153.2 | 10343 |
+| deep | 15 | 0.4145 | 38 | 0.5501 | 0.8029 | 100.00% | 152.7 | 10848 |
+| deep | 20 | 0.3879 | 46 | 0.5897 | 0.8136 | 100.00% | 153.6 | 10650 |
+| deep | 25 | 0.3691 | 50 | 0.6029 | 0.8276 | 100.00% | 153.2 | 10343 |
+| deep | 30 | 0.3578 | 55 | 0.6085 | 0.8250 | 100.00% | 154.1 | 10649 |
+| deep | 35 | 0.3516 | 57 | 0.6132 | 0.8264 | 100.00% | 153.8 | 10650 |
+| deep | 40 | 0.3493 | 55 | 0.6131 | 0.8253 | 100.00% | 154.6 | 10851 |
+| deep | 41 | 0.3484 | 55 | 0.6082 | 0.8215 | 100.00% | 154.6 | 10857 |
+
+### Validation · prior ablation, oracle and weight lock
+
+We held the epoch-35 EMA and the first 512 eligible validation prompts
+fixed. Dropping the prior substitutes the learned null memory rather than
+retraining a text-only model. Keeping the MLP prior added **5 exact
+matches**, 0.0132 Morgan and 0.0114 MACCS.
+
+| Validation rule | Exact / 512 | Morgan | MACCS | FCD ↓ |
+|:--|--:|--:|--:|--:|
+| Greedy + MLP v2 | 122 (23.83%) | 0.6248 | 0.8349 | 2.0562 |
+| Greedy · prior dropped | 117 (22.85%) | 0.6116 | 0.8235 | 2.2069 |
+| Beam=8 raw | 126 (24.61%) | 0.6549 | 0.8537 | 1.8414 |
+| Beam=8 weighted | 134 (26.17%) | 0.6719 | 0.8660 | 1.6382 |
+| Beam=10 raw | 126 (24.61%) | 0.6549 | 0.8537 | 1.8414 |
+| Beam=10 weighted | 135 (26.37%) | 0.6722 | 0.8655 | 1.6499 |
+| Oracle@8 | 245 (47.85%) | 0.7615 | 0.9157 | — |
+| Oracle@10 | 246 (48.05%) | 0.7651 | 0.9192 | — |
+
+One incremental KV-cache search per prompt returned ten candidates
+sorted by log probability divided by generated length to the power 0.6.
+The eight-candidate comparison takes its first eight, not a second
+width-eight search. It has the same raw top prediction but recomputes
+Morgan consensus within the prefix. The oracle columns are independent
+per-prompt maxima, not selections available to a model.
+
+Each candidate rule searched the same M4-B 30-point grid on validation
+only, maximizing exact rate plus Morgan, then exact. The aligner was
+the unchanged hard-negative Stage-2 v2 model. Both optima agreed.
+
+| Rule | LM | Cosine | MBR | Unscorable |
+|:--|--:|--:|--:|--:|
+| beam8 | 0.25 | 1 | 0.1 | 44 / 4096 |
+| beam10 | 0.25 | 1 | 0.1 | 62 / 5120 |
+
+The evaluator recorded `weights.json` SHA-256
+`755fc576ba4522a84669abda14a869e61b3a9731765241d054e941399f6a9e33`
+before opening the ChEBI test prompts. The two [paired test tables](#paired-generation-results)
+include both widths. On 3,273 rows, the ten-candidate reranker improved
+on raw decoding by 44 exact matches (765 → 809). Compared with the
+M4-B v2 rerank, it added 283 matches (+8.65 percentage points) and
+0.0596 Morgan. The decoder, prior, training exposure and candidate
+pool all changed; this difference cannot be attributed to width alone.
+CUDA reported allocation retries during evaluation. The complete job
+exited 0 and returned finite FCD values for all generation arms.
+
+### M5-2 probe comparison
+
+The [eight original descriptions](M3_RESULTS.md#eight-hand-written-probes)
+were checked against the M4 archive, in order. M3 Flow ×8 matched 0/8,
+M4-B weighted Beam=8 matched 3/8 and M5-2 weighted Beam=10 matched **2/8**.
+The last four columns refer to M5-2. Exact means identical canonical
+isomeric SMILES. Stereo requires the full correct structure for a chiral
+target; “No” need not mean a pure inversion. Cosine uses the frozen
+v2 scorer, not the adapted hybrid text tower.
+
+| Target | M3 · Flow ×8 | M4-B · v1 | M5-2 · v2 | Exact | Stereo | Morgan | Cosine |
+|:--|:--|:--|:--|--:|--:|--:|--:|
+| Fluorobenzene | `FCc1ccccc1F` | `Cc1ccccc1F` | `Fc1ccccc1F` | No | — | 0.5000 | 0.8214 |
+| 3-Fluoropyridine | `FC=CC1=CCN=CN1` | `Fc1cccnc1` | `Fc1cccnc1` | Yes | — | 1.0000 | 0.8522 |
+| Aspirin | `CC(=O)OC=CC=CCC(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` | Yes | — | 1.0000 | 0.8254 |
+| L-serine | `C[CH]N[C@H](CO)CC(=O)O` | `N[C@@H](C(=O)O)[C@@H](O)CO` | `C[C@@H](CO)NCC(=O)O` | No | No | 0.2963 | 0.8135 |
+| β-Lactam | `O=C1NCCON1` | `NC(=O)C1CNCCN1` | `N[C@@H]1CCCN1C=O` | No | — | 0.0690 | 0.8134 |
+| Methyl β-D-glucoside | `CO[CH]O[C@H](CO)[C@@H]1O[C@H](CO)[C@H](O)[C@H]1O` | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | `COC[C@H]1O[C@@H](O)[C@H](O)[C@@H](OC)[C@@H]1O` | No | No | 0.3714 | 0.8510 |
+| Caffeine | `CC(CN)C(=O)C1(C)CNC(=O)N1` | `CC(C)c1cn(C)c(=O)c(N)nc1=O` | `Cn1c(=O)c2c([nH]c(=O)n2C)n(C)c1=O` | No | — | 0.3714 | 0.7728 |
+| Palmitic acid | `CCCCCCCCCCCCCCCCCCCC=O` | `CCCCCCCCCCCCCCCCC(=O)O` | `CCCCCCCCCCCCCCCCCC(=O)O` | No | — | 1.0000 | 0.7942 |
+
+The glucoside was correct in M4-B but not M5-2. Neither chiral target
+had the correct connectivity in M5-2. The palmitic acid output contains
+18 carbons rather than 16 despite Morgan similarity of 1.0000. A
+fingerprint match is not an exact structure check.
+
+## PCDes · External zero-shot transfer
+
+The [KV-PLM split script](https://raw.githubusercontent.com/thunlp/KV-PLM/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret/sci_preprocess.py)
+defines test indices **[12000, 15000)**, zero-based. We paired the two
+files line by line and used the whole released description, not a sampled
+sentence, subject to the same 224-token SciBERT limit as ChEBI. The following are SHA-256 digests of the raw bytes on Colab.
+
+| Pinned GitHub source | SHA-256 |
+|:--|:--|
+| [align_smiles.txt](https://raw.githubusercontent.com/thunlp/KV-PLM/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret/align_smiles.txt) | `d3005854be3543e6f5ffa6c746edb8c3d70ee9c5b808f20eafd663430fb92c96` |
+| [align_des_filt3.txt](https://raw.githubusercontent.com/thunlp/KV-PLM/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret/align_des_filt3.txt) | `657ec6a31c06222e426c8d601160a97d27636189f72fa4c10d78b15ee6bdbdca` |
+
+Of 3,000 source rows, 2,364 matched an excluded InChIKey: 1,442 ChEBI
+train, 176 validation, 168 test and 578 PubChemSTM. We also dropped
+1 invalid structure, 2 missing keys, 19 length overflows, 29 OOV rows
+and 2 duplicate keys. All **583** eligible prompts were retained in
+source order without sampling. There were 17 repeated description strings
+beyond their first occurrences. Paired-row retrieval treats only the
+corresponding row as correct, even for repeated text.
+
+| Selected rows | ChEBI train | ChEBI val | ChEBI test | PubChemSTM | Stage-1 unlabeled |
+|:--|--:|--:|--:|--:|--:|
+| Paired-disjoint · 583 | 0 | 0 | 0 | 0 | 13 |
+| All-disjoint · 570 | 0 | 0 | 0 | 0 | 0 |
+
+The original M1 unlabeled JSONL was absent on the restored SSD.
+An isolated replay regenerated the 110,000 rows and matched the archived
+SHA-256 `296d46b05add8909b9d6a2cbe57dfba45e8ec8f36284201cbda365af7bf120b7`.
+The selected-index manifest SHA-256 is
+`904054758b63e5bdc791c6759fb1a4e28049fec40c35168b29cb9b44cb3183be`.
+These exclusions cover the specified structure sets. They do not certify
+absence from SciBERT pretraining or the synthetic M5-1 edited hard negatives.
+
+### PCDes retrieval
+
+Full-pool paired R@1 / 5 / 10 (%), using the corresponding frozen text
+and molecule projections. Both towers rank exactly the same rows within
+a pool. The 570-way comparison re-ranks the subset rather than filtering
+ranks computed on 583 candidates.
+
+| PCDes subset | Pool | Aligner | Text → molecule | Molecule → text |
+|:--|--:|--:|--:|--:|
+| Paired-disjoint | 583 | v1 | 16.81 / 37.22 / 49.06 | 19.38 / 39.79 / 51.63 |
+| Paired-disjoint | 583 | v2 | 26.42 / 49.91 / 60.72 | 29.85 / 51.63 / 61.58 |
+| All-disjoint | 570 | v1 | 16.84 / 37.37 / 49.65 | 19.47 / 40.35 / 51.75 |
+| All-disjoint | 570 | v2 | 26.84 / 50.00 / 60.88 | 30.00 / 51.75 / 61.75 |
+
+### PCDes generation
+
+No PCDes examples were used for training, model selection or weight
+tuning. M4-B used the archived (0.25, 1, 0.5) Beam=8 v1 rule; M5-2
+used the ChEBI-locked (0.25, 1, 0.1) Beam=10 v2 rule. The strict
+subset reuses the same predictions. Novelty in both tables is relative
+to ChEBI training SMILES, not the broader training union.
+
+**Paired-disjoint · 583 prompts**
+
+| Method | Exact | Valid | Unique | Novel | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| M4-B · Beam=8 + v1 | 3 (0.51%) | 100.00% | 92.62% | 79.07% | 0.6197 | 0.4865 | 44.8130 | 0.5462 | 0.3911 | 0.2392 | 5.3033 |
+| M5-2 · greedy | 9 (1.54%) | 100.00% | 94.34% | 89.82% | 0.5074 | 0.3804 | 41.9554 | 0.5435 | 0.3638 | 0.2338 | 5.7905 |
+| M5-2 · Beam=10 raw | 9 (1.54%) | 100.00% | 92.80% | 82.81% | 0.5366 | 0.4176 | 39.5386 | 0.5750 | 0.3984 | 0.2651 | 5.1394 |
+| M5-2 · Beam=10 + v2 | 10 (1.72%) | 100.00% | 93.48% | 84.95% | 0.5675 | 0.4394 | 40.0617 | 0.5864 | 0.4106 | 0.2709 | 5.1697 |
+
+**All-disjoint · 570 prompts**
+
+| Method | Exact | Valid | Unique | Novel | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| M4-B · Beam=8 + v1 | 3 (0.53%) | 100.00% | 92.46% | 78.94% | 0.6214 | 0.4894 | 44.2561 | 0.5443 | 0.3894 | 0.2394 | 5.3599 |
+| M5-2 · greedy | 9 (1.58%) | 100.00% | 94.21% | 89.57% | 0.5105 | 0.3821 | 41.5667 | 0.5438 | 0.3641 | 0.2350 | 5.8264 |
+| M5-2 · Beam=10 raw | 9 (1.58%) | 100.00% | 92.63% | 82.58% | 0.5370 | 0.4182 | 39.0544 | 0.5736 | 0.3966 | 0.2657 | 5.1818 |
+| M5-2 · Beam=10 + v2 | 10 (1.75%) | 100.00% | 93.33% | 84.77% | 0.5681 | 0.4402 | 39.5825 | 0.5855 | 0.4089 | 0.2714 | 5.2194 |
+
+On the 583 prompts, M5-2 weighted decoding improved exact recovery by
+seven molecules and Morgan by 0.0317 vs M4-B. Both BLEU scores fell.
+Relative to M5-2 raw beams, reranking added one exact match but slightly
+worsened FCD and edit distance. The nested subsets are not independent
+replicates. These are results for a filtered paragraph-to-structure task,
+not for the entire unfiltered PCDes retrieval benchmark.
+
+### M5-2 verification
+
+Windows and Colab each passed **74 tests**. The verified pull under
+`E:\t2s_artifacts\m5_hybrid` contains only the EMA inference checkpoint
+and these two reports. It excludes datasets, candidate banks, optimizer
+states and caches.
+
+| File | SHA-256 |
+|:--|:--|
+| `hybrid_v2_best.pt` | `dceec5cef9a2d363c2936bf3180bb716265b6358762ddf7ec004204b6c3557ae` |
+| `metrics.json` | `1a8a8872a36da876026e9abcf050697ef7ea2e0346f3a72de82453a88991c63b` |
+| `pcdes_zeroshot.json` | `1f4ec39059564771f14283bc1eeb4dda1b2c51c2f73ff1c9567add68cf202ee4` |
 
 ## The continuous latent precision cliff
 

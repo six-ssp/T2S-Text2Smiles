@@ -12,15 +12,66 @@ if [[ -z ${WORK_ROOT:-} ]]; then
   WORK_ROOT=$("${ssh_cmd[@]}" "$COLAB_SSH" "cd '$remote' && source scripts/colab_env.sh && echo \"\$WORK_ROOT\"")
 fi
 [[ $WORK_ROOT == /content/* ]]
-mkdir -p "$dest/m0"
+mkdir -p "$dest"
 case "${1:-m0}" in
   m0)
+    mkdir -p "$dest/m0"
     for name in data_stats vocab_selfies vocab_smiles; do
       echo "$name.json"
     done | rsync -av --files-from=- --max-size=1m -e "${ssh_cmd[*]}" \
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m5_hybrid ]]; then
+      # Only the EMA checkpoint and aggregate reports. Never pull PCDes rows, caches or beams.
+      mkdir -p "$dest/m5_hybrid"
+      cd "$dest/m5_hybrid"
+      files=(checkpoints/stage5_hybrid_v2/best.pt
+             runs/stage5_hybrid_v2/metrics.json
+             runs/stage5_hybrid_v2/pcdes_zeroshot.json)
+      names=(hybrid_v2_best.pt metrics.json pcdes_zeroshot.json)
+      hashes=$("${ssh_cmd[@]}" "$COLAB_SSH" "cd '$WORK_ROOT' && sha256sum ${files[*]}")
+      for i in "${!files[@]}"; do
+        rsync -tv --checksum --partial-dir=.partial --max-size=550m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/${files[i]}" "${names[i]}.new"
+      done
+      python3 - "$hashes" "${names[@]}" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+hashes = [line.split()[0] for line in sys.argv[1].splitlines()]
+names = sys.argv[2:]
+if len(hashes) != len(names):
+    raise SystemExit("Invalid SHA-256 response")
+for name, expected in zip(names, hashes):
+    digest = hashlib.sha256()
+    with Path(name + ".new").open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise SystemExit("Digest mismatch: " + name)
+    print("Verified", name, expected)
+report, pcdes = [json.loads(Path(name + ".new").read_bytes()) for name in names[1:]]
+if not report["best_sha256"] == pcdes["best_sha256"] == hashes[0]:
+    raise SystemExit("M5-2 reports disagree with the EMA checkpoint")
+if pcdes["metrics_sha256"] != hashes[1] or pcdes["weights_sha256"] != report["weights_sha256"]:
+    raise SystemExit("PCDes was evaluated against different ChEBI-20 metrics")
+audit = pcdes["audit"]
+if (pcdes["smoke"] or pcdes["retuned"] or any(audit["overlap"].values())
+        or any(audit["strict_overlap"].values())):
+    raise SystemExit("PCDes split or zero-shot protocol mismatch")
+if (not report["evaluation_complete"] or len(report["probes"]) != 8
+        or report["test_len256"]["beam10_weighted"]["count"] != 3273
+        or report["test_rdkit"]["beam10_weighted"]["count"] != 3300
+        or not 0 < pcdes["paired_disjoint"]["count"] == audit["selected"] <= 1500
+        or not 0 <= pcdes["all_disjoint"]["count"] == audit["all_disjoint"] <= audit["selected"]):
+    raise SystemExit("Incomplete M5-2 evaluation")
+# Publish metrics last, after all three transfers have been validated.
+for name in (names[0], names[2], names[1]):
+    Path(name + ".new").replace(name)
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m5_align ]]; then
       mkdir -p "$dest/m5_align"
       cd "$dest/m5_align"
@@ -202,10 +253,11 @@ print("Verified best.pt", checksum.hexdigest())
 PY
       exit 0
     fi
-    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align]" >&2; exit 1; }
-    rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --include='*/' \
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid]" >&2; exit 1; }
+    # M5-2 must go through the dedicated verified three-file backup above.
+    rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --exclude='stage5_hybrid_v2/' --exclude='pcdes/' --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"
     ;;
-  *) echo "Usage: $0 [m0|runs [m1|m1_v2 [metadata]]]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [m0|runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid]]" >&2; exit 1 ;;
 esac
