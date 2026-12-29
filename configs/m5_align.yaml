@@ -1,0 +1,21 @@
+# Overlay only in train_align_v2; do not change sealed M2-M4 configurations.
+freeze_text_layers: 2
+checkpoint_threshold_mib: 11264
+noise_std: 0.05
+margin: 0.10
+rank_weight: 0.25
+phases:
+  broad:
+    epochs: 5
+    warmup_fraction: 0.05
+    lr_text: 4.0e-5
+    min_lr_text: 1.0e-5
+    lr_proj: 5.0e-4
+    min_lr_proj: 5.0e-5
+  hard:
+    epochs: 20
+    warmup_fraction: 0.05
+    lr_text: 2.5e-5
+    min_lr_text: 1.0e-6
+    lr_proj: 2.0e-4
+    min_lr_proj: 5.0e-6

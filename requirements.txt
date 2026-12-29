@@ -1,6 +1,7 @@
 # Additive Colab dependencies. Keep the native CUDA torch installation.
 # Bootstrap checks installed distributions before calling pip.
 numpy
+requests
 transformers
 tokenizers
 accelerate

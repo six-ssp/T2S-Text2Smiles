@@ -65,17 +65,29 @@ class Alignment(nn.Module):
 
 @torch.inference_mode()
 def features(model, data, tokens, z, cache=False):
-    """Identical batching/quantization for validation, model selection and disk export."""
+    """Validate/export both towers, or pass just the projector and tokens=None for replay."""
     model.eval()
-    length = data.cfg["data"]["max_cache_text_len"]
+    chemistry_only = tokens is None
+    if chemistry_only and cache:
+        raise ValueError("Cannot export sequence features without tokens")
+    if not chemistry_only and len(tokens) != len(z):
+        raise ValueError("Text and chemical feature counts differ")
+    project = model if chemistry_only else model.project
+    # Keep the inference-mode generator and its yield boundaries: resuming it
+    # can restore the caller's autocast state. The locked caches use this path.
     with data.amp():
-        for idx in vae.batches(range(len(tokens)), data.cfg["alignment"]["batch_size"]):
-            ids, mask = model.inputs(tokens, idx)
-            pooled, seq = model.text(ids, mask)
-            mol = model.project.encode_chem(z[idx].float().to(data.device))
-            text = model.project.encode_text(pooled)
+        for idx in vae.batches(range(len(z)), data.cfg["alignment"]["batch_size"]):
+            if not chemistry_only:
+                ids, mask = model.inputs(tokens, idx)
+                pooled, seq = model.text(ids, mask)
+            mol = project.encode_chem(z[idx].float().to(data.device))
+            if chemistry_only:
+                yield dict(e_mol=mol.half().cpu())
+                continue
+            text = project.encode_text(pooled)
             result = dict(e_mol=mol.half().cpu(), e_text=text.half().cpu())
             if cache:
+                length = data.cfg["data"]["max_cache_text_len"]
                 pad = max(0, length-ids.size(1))
                 result.update(text_seq=F.pad(seq[:, :length].half(), (0, 0, 0, pad)).cpu(),
                               text_pad_mask=F.pad(~mask[:, :length].bool(), (0, pad), value=True).cpu())

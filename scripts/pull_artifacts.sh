@@ -21,6 +21,41 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m5_align ]]; then
+      mkdir -p "$dest/m5_align"
+      cd "$dest/m5_align"
+      # Keep corpora, augmented views, hard negatives, caches, beams and resumes remote.
+      for pair in runs/stage5_align_v2/metrics.json:metrics.json \
+          checkpoints/stage5_align_v2/best.pt:best.pt \
+          checkpoints/stage3a_mlp_v2/best.pt:mlp_v2_best.pt; do
+        name=${pair#*:}
+        rsync -av --partial-dir=.partial --max-size=500m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/${pair%:*}" "$name.new"
+      done
+      python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+
+report = json.loads(Path("metrics.json.new").read_text())
+if (any(report["pubchemstm"]["overlap"].values()) or any(report["negatives"]["overlap"].values())
+        or report["beam"]["test_len256"]["v2"]["count"] != 3273
+        or report["retrieval"]["v2"]["val_len256"]["full"]["count"] != 3274):
+    raise SystemExit("Incomplete M5-1 report or overlapping keys")
+for name, expected in [("best.pt", report["best_sha256"]),
+                       ("mlp_v2_best.pt", report["mlp_v2"]["best_sha256"])]:
+    h = hashlib.sha256()
+    with Path(name + ".new").open("rb") as f:
+        for block in iter(lambda: f.read(1024**2), b""):
+            h.update(block)
+    if h.hexdigest() != expected:
+        raise SystemExit("Digest mismatch: " + name)
+    print("Verified", name, expected)
+for name in ("best.pt", "mlp_v2_best.pt", "metrics.json"):
+    Path(name + ".new").replace(name)
+print("metrics.json", hashlib.sha256(Path("metrics.json").read_bytes()).hexdigest())
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m4 ]]; then
       target="$dest/m4"
       mkdir -p "$target"
@@ -167,7 +202,7 @@ print("Verified best.pt", checksum.hexdigest())
 PY
       exit 0
     fi
-    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4]" >&2; exit 1; }
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align]" >&2; exit 1; }
     rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"

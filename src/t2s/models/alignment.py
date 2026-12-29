@@ -110,23 +110,38 @@ class ChemTextAligner(nn.Module):
         """Project pooled text embedding `(B, text_in_dim)` -> L2-normalized `(B, align_dim)`."""
         return self.text_proj(text_pooled)
 
-    def compute_loss(self, z_mol: torch.Tensor, text_pooled: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Compute FP32-safe symmetric InfoNCE contrastive loss."""
+    def compute_loss(self, z_mol: torch.Tensor, text_pooled: torch.Tensor,
+                     hard: torch.Tensor | None = None, *, margin: float = .10,
+                     rank_weight: float = .25) -> Dict[str, torch.Tensor]:
+        """Symmetric InfoNCE; optional (B,H,K,D) negatives are local to their prompt."""
         e_mol = self.encode_chem(z_mol)
         e_text = self.encode_text(text_pooled)
-
+        if hard is not None:
+            if (hard.ndim != z_mol.ndim + 1 or hard.shape[0] != len(z_mol)
+                    or hard.shape[1] < 1 or hard.shape[2:] != z_mol.shape[1:]):
+                raise ValueError("Expected hard negatives [B,H,*chemical_shape]")
+            e_hard = self.encode_chem(hard.flatten(0, 1)).reshape(len(z_mol), hard.size(1), -1)
         scale = self.logit_scale.float().clamp(max=math.log(100.0)).exp()
         # Autocast would otherwise downcast even explicitly FP32 operands.
         with torch.amp.autocast(e_mol.device.type, enabled=False):
-            logits_t2m = scale * (e_text.float() @ e_mol.float().t())
-        logits_m2t = logits_t2m.t()
-
-        labels = torch.arange(e_mol.size(0), device=e_mol.device)
-        loss_t2m = F.cross_entropy(logits_t2m, labels)
-        loss_m2t = F.cross_entropy(logits_m2t, labels)
-        loss = 0.5 * (loss_t2m + loss_m2t)
+            sim = e_text.float() @ e_mol.float().t()
+            logits = scale * sim
+            labels = torch.arange(len(z_mol), device=e_mol.device)
+            loss_t2m = F.cross_entropy(logits, labels)
+            loss_m2t = F.cross_entropy(logits.t(), labels)
+            loss = 0.5 * (loss_t2m + loss_m2t)
+            diagnostics = {}
+            if hard is not None:
+                neg = (e_text.float()[:, None] * e_hard.float()).sum(-1)
+                gap = sim.diagonal()[:, None] - neg
+                rank = F.relu(margin - gap).mean()
+                extended = F.cross_entropy(torch.cat((logits, scale * neg), dim=1), labels)
+                loss = .5 * (loss + extended) + rank_weight * rank
+                diagnostics = dict(loss_hard=extended.detach(), loss_rank=rank.detach(),
+                                   mean_gap=gap.detach().mean())
 
         return {
+            **diagnostics,
             "loss": loss,
             "loss_t2m": loss_t2m.detach(),
             "loss_m2t": loss_m2t.detach(),

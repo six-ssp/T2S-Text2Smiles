@@ -25,6 +25,8 @@ def emit(**row):
 
 
 class Stage3:
+    compact = False
+
     def __init__(self, root, smoke):
         self.root, self.smoke = root, smoke
         self.cfg = vae.load_config(vae.ROOT / "configs" / ("smoke_cpu.yaml" if smoke else "default_t4.yaml"))
@@ -160,8 +162,12 @@ def validate(data, model, val, flow, full=False):
             mse = F.mse_loss(z, val["z_norm"].float()).item()
     if not full:
         z = z[:size]
-    score = data.score(data.decode(z), val["smiles"][:len(z)], z, e[:len(z)])
+    pred, refs = data.decode(z), val["smiles"][:len(z)]
+    score = data.score(pred, refs, z, e[:len(z)])
     if full:
+        if data.compact and not data.smoke:
+            from sample_and_eval import fcd
+            score.update(fcd(pred, refs))
         return dict(score, latent_mse=mse)
     fields = {"exact": "exact_match", "valid": "validity", "morgan": "morgan_fts",
               "maccs": "maccs_fts", "align_cos": "mean_align_cos"}
@@ -172,9 +178,15 @@ def validate(data, model, val, flow, full=False):
     return row
 
 
+def mlp_score(row):
+    return row["val_morgan_512"] - row["val_mse"], row["val_morgan_512"]
+
+
 def train(data, kind, resume=None, auto=False):
-    cfg, run = data.cfg, RUNS[kind]
+    cfg, run = data.cfg, RUNS[kind] + ("_v2" if data.compact else "")
     flow = kind == "flow_prior"
+    if data.compact and flow:
+        raise ValueError("The compact cache cannot condition Flow")
     c = cfg[kind]
     save = data.root / "checkpoints" / run
     latest, best = save / "latest.pt", save / "best.pt"
@@ -265,10 +277,10 @@ def train(data, kind, resume=None, auto=False):
                 planned = min(planned, epoch + max(0, int((remaining-100)/(avg+1))))
         row.update(epoch=epoch, planned_epochs=planned, global_step=step, seconds=duration,
                    lr=opt.param_groups[0]["lr"], skipped=steps-(step-before))
-        if epoch == planned or epoch % (25 if flow else 10) == 0 or (not flow and epoch == 1):
+        candidate = epoch == planned or epoch % (25 if flow else 10) == 0 or (not flow and epoch == 1)
+        if candidate and not data.compact:
             row.update(validate(data, ema if flow else net, val, flow))
-            score = ((row["val_morgan_256"], row["val_exact_256"]) if flow else
-                     (row["val_morgan_512"] - row["val_mse"], row["val_morgan_512"]))
+            score = (row["val_morgan_256"], row["val_exact_256"]) if flow else mlp_score(row)
             if not best_epoch or score > leader:
                 leader, best_epoch = score, epoch
                 vae.save_checkpoint(best, ema if flow else net, epoch=epoch, global_step=step,
@@ -277,6 +289,15 @@ def train(data, kind, resume=None, auto=False):
             net.eval()
             with torch.inference_mode(), data.amp():
                 row["val_mse"] = F.mse_loss(net(val["e_text"].float()).float(), val["z_norm"].float()).item()
+            if data.compact:
+                # Track provisional MSE only; no VAE is loaded before the last optimizer update.
+                if not best_epoch or -row["val_mse"] > leader[0]:
+                    leader, best_epoch = (-row["val_mse"], 0.), epoch
+                if candidate:
+                    path = save / f"candidate_{epoch}.pt"
+                    vae.save_checkpoint(path, net, epoch=epoch, global_step=step, config=cfg,
+                                        extra=dict(provenance=data.provenance))
+                    row["candidate_sha256"] = vae.digest(path)
         history.append(row)
         emit(**row)
         summary.update(best_epoch=best_epoch, global_step=step, planned_epochs=planned)
@@ -286,6 +307,10 @@ def train(data, kind, resume=None, auto=False):
                                  best_epoch=best_epoch, planned_epochs=planned,
                                  elapsed=time.monotonic()-start, rng=torch.get_rng_state(),
                                  cuda_rng=torch.cuda.get_rng_state() if data.enabled else None))
+    if data.compact:
+        del opt, scheduler, batches
+        best_epoch = data.select(save, history, net, val)
+        summary["selection"] = "max(val_morgan_512 - val_mse, tie=val_morgan_512), after optimization"
     if not flow:
         net.load_state_dict(read_pt(best)["model"])
         summary["val_len256"] = validate(data, net, val, False, full=True)
@@ -296,19 +321,22 @@ def train(data, kind, resume=None, auto=False):
     return step
 
 
-def main(kind):
+def main(kind, compact_cls=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--auto-resume", action="store_true")
+    if compact_cls:
+        parser.add_argument("--v2", action="store_true", help="Use the isolated Stage 2 v2 pooled cache")
     args = parser.parse_args()
+    data_cls = compact_cls if compact_cls and args.v2 else Stage3
     torch.set_num_threads(2)
     if args.smoke_test:
         with tempfile.TemporaryDirectory(dir=vae.ROOT) as tmp:
-            data = Stage3(Path(tmp), True)
+            data = data_cls(Path(tmp), True)
             assert train(data, kind) == train(data, kind, auto=True) == 2
     else:
-        train(Stage3(Path(os.environ["WORK_ROOT"]), False), kind, args.resume, args.auto_resume)
+        train(data_cls(Path(os.environ["WORK_ROOT"]), False), kind, args.resume, args.auto_resume)
 
 
 if __name__ == "__main__":

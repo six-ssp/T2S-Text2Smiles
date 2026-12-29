@@ -67,6 +67,47 @@ def test_stage2_alignment():
     run_script("train_align.py", "--smoke-test")
 
 
+def test_hard_negative_loss():
+    from torch.nn import functional as F
+
+    set_seed(42)
+    net = ChemTextAligner(8, 6, 12, 4, dropout=0.)
+    z, text = torch.randn(3, 2, 4), torch.randn(3, 6)
+    hard = torch.randn(3, 2, 2, 4, requires_grad=True)
+    old = net.compute_loss(z, text)
+    out = net.compute_loss(z, text, hard)
+    # Only the two negatives belonging to each prompt augment its denominator.
+    t, m = old["e_text"], old["e_mol"]
+    pos = t @ m.T
+    scores = torch.stack([net.encode_chem(neg) @ x for x, neg in zip(t, hard)])
+    targets = torch.arange(3)
+    extended = F.cross_entropy(torch.cat([pos, scores], 1)*old["logit_scale"], targets)
+    rank = F.relu(.1 + scores - pos.diagonal()[:, None]).mean()
+    torch.testing.assert_close(out["loss"], .5*(old["loss"] + extended) + .25*rank)
+    torch.testing.assert_close(out["loss_rank"], rank)
+    out["loss"].backward()
+    assert hard.grad.isfinite().all() and hard.grad.norm() > 0
+    assert net.text_proj.out_proj.weight.grad.norm() > 0 and net.logit_scale.grad.isfinite()
+    with pytest.raises(ValueError, match="hard negatives"):
+        net.compute_loss(z, text, hard[1:])
+
+
+def test_stage2_v2_alignment():
+    run_script("train_align_v2.py", "--smoke-test")
+
+
+def test_v2_repeated_chebi_batches(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from train_align_v2 import epoch_batches
+
+    set_seed(42)
+    rows = [dict(inchikey=i) for i in range(128)] * 2
+    tokens = [[1] * (i + 1) for i in range(128)] * 2
+    batches = epoch_batches(rows, tokens, 16)
+    assert sorted(i for b in batches for i in b) == list(range(256))
+    assert all(len({rows[i]["inchikey"] for i in b}) == 16 for b in batches)
+
+
 def test_stage2_cache():
     run_script("cache_latents.py", "--smoke-test")
 

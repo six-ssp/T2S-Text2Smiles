@@ -5,13 +5,15 @@ decoded structures recovered 166 rather than 100 exact matches on 3,273
 eligible test prompts. Doubling the validation bank from 8 to 16 increased
 coverage, but recovered no additional exact matches in aggregate.
 On those test prompts the hybrid recovered 430 with greedy decoding,
-479 with raw beam search and **504 (15.40%)** with three-signal reranking.
+479 with raw beam search and 504 (15.40%) with three-signal reranking.
+Replacing the aligner on those same beams raised the count to **526
+(16.07%)**. Retuning the weights on validation made no further change.
 The largest increase was from changing the decoder, not increasing N.
 Relative to raw Beam=8, reranking added 25 matches and improved Morgan
 by .0102. Relative to M4-A, however, novelty fell from 91.45% to 61.16%.
 Use M4-A as a higher-novelty comparison, not as the leading exact-match model.
 
-M4 reuses the previously reported M3 test set. This is a paired comparison,
+M4 and M5-1 reuse the previously reported M3 test set. This is a paired comparison,
 **not a new unseen holdout**. Model selection used validation only. Results
 are from one run; no claim of statistical significance is made.
 
@@ -33,6 +35,9 @@ are from one run; no claim of statistical significance is made.
 | M4-B greedy | Generation · test 3,273 | 430 (13.14%) | 0.5378 Morgan | 0.8750 FCD |
 | M4-B beam 8 raw | Generation · test 3,273 | 479 (14.63%) | 0.5851 Morgan | 0.6035 FCD |
 | M4-B beam 8 weighted | Generation · test 3,273 | 504 (15.40%) | 0.5953 Morgan | 0.5737 FCD |
+| M5-1 aligner v2 | Retrieval · test 3,273 | 63.95% T→M R@1 | 64.93% M→T R@1 | Paired-row retrieval |
+| M5-1 MLP v2 | Generation · val 3,274 | 64 (1.95%) | 0.3134 Morgan | 2.6349 FCD |
+| M5-1 M4-B beam 8 · v2 reranker | Generation · test 3,273 | 526 (16.07%) | 0.5994 Morgan | 0.5712 FCD |
 
 M0 removed 147 rows from 26,399 convertible training examples.
 The 79 validation and 68 test InChIKey overlaps fell to zero. The
@@ -191,6 +196,111 @@ bank replay and final evaluation. Peak allocated memory
 | 20 | 0.5834 | 31 | 0.5245 | 0.7812 | 100.00% | 4.05e-05 | 9583 | 0 |
 | 25 | 0.5704 | 35 | 0.5439 | 0.7870 | 100.00% | 1e-05 | 9454 | 0 |
 
+## M5-1 · Hard-negative alignment and paired reranking
+
+**Data audit.** Joining 250,950 pinned PubChemSTM CIDs to 431 pages of
+PubChem Record Descriptions yielded 194,576 usable text–structure pairs.
+This reconstructs the corpus from the retrieved description snapshot, not
+the original text release. We excluded 12,908 ChEBI InChIKey matches
+(10,316 train, 1,277 validation, 1,315 test), another 20,921 CID matches,
+38,609 duplicate keys, 1,471 overlength rows, 394 out-of-vocabulary rows
+and 27 invalid, failed-conversion or missing-key rows. Of 120,246 eligible
+pairs, the length-stratified selection retained **120,000**.
+
+The saved manifest reports **0 / 0 / 0** shared InChIKeys and **0 / 0 / 0**
+shared CIDs against `train_no_leak.jsonl`, `val.jsonl` and `test_rdkit.jsonl`,
+including held-out rows outside the length limit. The 25,558 distinct
+edited negatives also share zero keys with these splits. These checks
+do not rule out exposure during unlabeled or language-model pretraining.
+
+**Training and selection.** Five broad epochs mixed the additional pairs
+with twice-sampled eligible ChEBI training rows. Starting from epoch 5,
+20 ChEBI-only epochs added two negatives per prompt: a different-key
+training neighbor and a single-edit variant. Epoch 25 won on the mean of
+the two full validation R@1 scores plus the mean of validation Beam=8
+exact and Morgan at the original weights. Several training choices
+changed together, so the comparison does not isolate the loss alone.
+
+### Stage 2 retrieval
+
+Each cell gives R@1 / 5 / 10 (%). Full retrieval ranks paired rows in
+the entire eligible split. The 64-way protocol uses 51 disjoint groups
+(3,264 queries per split, seed 42), discarding the short final group.
+
+| Pool | Aligner | Text → molecule | Molecule → text |
+|:---|:---|---:|---:|
+| Val · 3,274 | M2 v1 | 64.26 / 89.68 / 93.46 | 63.23 / 89.52 / 93.83 |
+| Val · 3,274 | M5-1 v2 | 64.69 / 91.48 / 94.72 | 65.27 / 90.90 / 94.69 |
+| Test · 3,273 | M2 v1 | 63.49 / 89.43 / 93.55 | 63.21 / 90.31 / 94.07 |
+| Test · 3,273 | M5-1 v2 | 63.95 / 90.99 / 95.36 | 64.93 / 91.38 / 95.20 |
+| Val · 64-way | M2 v1 | 95.53 / 99.33 / 99.79 | 95.28 / 99.42 / 99.75 |
+| Val · 64-way | M5-1 v2 | 96.51 / 99.33 / 99.69 | 95.96 / 99.26 / 99.66 |
+| Test · 64-way | M2 v1 | 95.31 / 99.33 / 99.82 | 95.68 / 99.45 / 99.85 |
+| Test · 64-way | M5-1 v2 | 96.26 / 99.45 / 99.72 | 96.02 / 99.57 / 99.82 |
+
+All six full-pool recalls improved on each split. The smaller pools were
+near saturation; R@10 fell slightly in both directions on both splits.
+
+### M4-B Beam=8 · direct swap versus validation retuning
+
+The decoder, MLP **v1** prior, eight candidates, log probabilities and MBR
+scores stayed fixed. Only the alignment cosine changed. The 30-point grid
+on the first 512 validation prompts selected the original **(0.25, 1, 0.5)**
+for length-normalized log probability, cosine and MBR. The two v2 rows per
+split therefore represent the same rule, not independent replicates.
+
+| Split | Scorer | Exact | Morgan | MACCS | RDK | FCD ↓ | Valid | Unique | Novel |
+|:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Val 512 | v1 · fixed | 86 (16.80%) | 0.6080 | 0.8336 | 0.7021 | 2.0076 | 100% | 99.02% | 59.57% |
+| Val 512 | v2 · fixed | 89 (17.38%) | 0.6113 | 0.8359 | 0.7083 | 1.9814 | 100% | 99.02% | 60.55% |
+| Val 512 | v2 · retuned | 89 (17.38%) | 0.6113 | 0.8359 | 0.7083 | 1.9814 | 100% | 99.02% | 60.55% |
+| Test 3,273 | v1 · fixed | 504 (15.40%) | 0.5953 | 0.8276 | 0.7003 | 0.5737 | 100% | 94.56% | 61.16% |
+| Test 3,273 | v2 · fixed | 526 (16.07%) | 0.5994 | 0.8318 | 0.7051 | 0.5712 | 100% | 95.05% | 61.72% |
+| Test 3,273 | v2 · retuned | 526 (16.07%) | 0.5994 | 0.8318 | 0.7051 | 0.5712 | 100% | 95.05% | 61.72% |
+
+The net gain was 3 validation and **22 test matches (+0.67 percentage
+points)**. Among 1,117 test prompts with the reference and a scorable
+different-key alternative, the reference beat all such alternatives by
+cosine alone 26.32% → 28.11% of the time. The corresponding validation
+rates were 23.66% → 30.11% (186 prompts). These are diagnostics, not
+selection inputs. No new `test_rdkit` score was computed for v2.
+
+### Stage 3A · pooled MLP validation
+
+Both versions used the same frozen ChemVAE, standardized targets, MLP
+configuration and 60-epoch schedule. Selection maximized Morgan on 512
+validation prompts minus full validation MSE, breaking ties by Morgan.
+MLP v2 deferred candidate decoding until optimization ended. The table
+uses **all 3,274** `val_len256` rows, not the selection subset.
+
+| MLP | Epoch | MSE ↓ | Exact | Morgan | MACCS | RDK | FCD ↓ | Valid | Unique | Novel |
+|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v1 | 60 | 0.4392 | 36 (1.10%) | 0.3091 | 0.6395 | 0.4367 | 2.6310 | 100% | 95.72% | 89.85% |
+| v2 | 50 | 0.4196 | 64 (1.95%) | 0.3134 | 0.6456 | 0.4426 | 2.6349 | 99.97% | 95.29% | 91.38% |
+
+MLP v2 recovered 28 more references, but FCD rose slightly. This is
+validation only; neither the hybrid nor Rectified Flow was retrained on v2.
+
+**Replay integrity.** The chemistry-only replay now uses the same
+`train_align.features()` generator as export, with cached text vectors.
+On the measured T4 runtime the first projection batch used FP16 autocast;
+after the first yield it ran in FP32. Keeping autocast on for every batch
+had changed validation text→molecule R@1 from 2,118 to 2,117 hits. With the
+shared path, all archived recall and count checks pass exactly. Only mean
+cosines allow 1e−6 absolute reduction noise.
+
+Windows and Colab each passed **55 tests**. The mixed-precision regression
+also compared exported and replayed vectors on the T4. The final evaluation
+reused the completed training runs and stored beams. The following are the
+only files in `E:\t2s_artifacts\m5_align`; both checkpoint hashes match the
+report, and the report hash matches the Colab evaluation log.
+
+| Compact artifact | SHA-256 |
+|:---|:---|
+| `best.pt` | `d0ff70e9f7ec740453ad27cfbbde3481b028fcee5a0ef7bd09a3d45adcd7fe32` |
+| `mlp_v2_best.pt` | `06c9d3f851766e25979131daf17634440992842e3ac58c73e533502e7495c66d` |
+| `metrics.json` | `f164aa9b4293f0d1fa8d63c92d347cb81de377f5f4d79d9beeb8ede9ab20277e` |
+
 ## The continuous latent precision cliff
 
 The [LDMol audit](LDMOL_AUDIT.md) describes diffusion over 127 × 64
@@ -267,7 +377,7 @@ All 256 regenerated shards passed the exporter checks; cache manifest
 matched the M3 lock. As in M2 the manifest summarizes the shards;
 it is not a hash of every tensor byte.
 
-Windows and Colab each passed 36 tests, including cached decoding versus
+For M4, Windows and Colab each passed 36 tests, including cached decoding versus
 teacher-forced scores, reranking, resume and metadata recovery. The
 evaluation log contained CUDA allocation retry warnings, but the process
 exited 0 and populated all three paired test rows and all eight probes.

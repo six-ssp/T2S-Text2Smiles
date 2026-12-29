@@ -51,13 +51,13 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 #disks .pill{font:12px/1.6 var(--mono);padding:3px 9px}
 .notice:not(:empty){margin-top:12px;padding:9px 14px;color:var(--gold);font-size:13px;border-left:2px solid;background:#ffb6540c;overflow-wrap:anywhere}
 .sectionhead{margin:23px 0 12px}.heading>.icon{color:var(--mint);width:19px;height:19px}
-#pipeline{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:16px}
+#pipeline{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:16px}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
 .stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
 .stage.completed{background:linear-gradient(125deg,#10292c,#101b25);border-color:#1e4146}
 .stage b{font:600 13px var(--mono);white-space:nowrap}.completed b{color:var(--mint)}.running b{color:var(--blue)}
-.stage h3{color:var(--fg);margin:12px 0 3px}.stage.pending h3{color:#adbbcd}
+.stage h3{color:var(--fg);margin:12px 0 3px;text-wrap:balance}.stage.pending h3{color:#adbbcd}
 .stage p{font-size:12px}.stage .between{gap:4px;flex-wrap:wrap}
 #runInfo{display:flex;align-items:center;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--dim)}
 #runInfo .bar{width:85px}#runInfo b{color:var(--fg);font-family:var(--mono);font-weight:500}
@@ -80,6 +80,9 @@ table{border-collapse:collapse;width:100%;text-align:right;font:13px var(--mono)
 th,td{padding:13px 17px}th{font:500 12px "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--dim);background:#18253599}
 td{border-top:1px solid var(--line)}td:first-child,th:first-child{text-align:left}
 tbody tr:hover{background:#253a5144}tr.active{background:#316d9c13;color:#a9d2ff}td .sub{margin-left:10px}
+.m5Grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:14px}
+.m5Grid h3{padding:14px 14px 10px}.m5Grid :is(th,td){padding:8px 12px}
+.m5Grid .sub{padding:10px 12px;line-height:1.7}.m5Grid .gain{color:var(--mint)}.m5Grid .drop{color:var(--gold)}
 .bottom{display:grid;grid-template-columns:1.16fr 1fr;gap:16px;margin-top:22px}
 .bottom article{overflow:hidden}
 .bottom .between{padding:15px 17px;border-bottom:1px solid var(--line);flex-wrap:wrap}
@@ -93,11 +96,11 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
 @media(max-width:1230px){
  #telemetry{grid-template-columns:1fr .8fr 1.2fr .75fr .75fr;row-gap:18px}
  #telemetry .stat:nth-child(6){grid-column:span 2;border:0}#disks{grid-column:span 3;display:flex;flex-wrap:wrap}
- #pipeline{gap:10px}.stage{padding:12px 10px}.stage:not(:last-child):after{width:11px}
+ #pipeline{gap:10px;grid-auto-flow:row;grid-template-columns:repeat(4,minmax(0,1fr))}
+ .stage{padding:12px 10px}.stage:not(:last-child):after{display:none}
  .chart{padding:13px 12px 8px}.hero{font-size:17px}.tools{gap:11px}
 }
 @media(max-width:1020px){
- #pipeline{grid-template-columns:repeat(3,1fr)}.stage:nth-child(3n):after{display:none}
  .charts{grid-template-columns:repeat(2,minmax(0,1fr))}.chart:last-child{grid-column:1/-1}
  .bottom{grid-template-columns:1fr}.tools{gap:16px}.sectionhead{align-items:flex-start}
 }
@@ -107,6 +110,7 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  #telemetry{grid-template-columns:1fr 1fr;padding:14px 0}
  #telemetry .stat{border:0;grid-column:auto}#telemetry .stat:nth-child(3),#disks{grid-column:1/-1}
  #pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}.stage:after{display:none}
+ .m5Grid :is(th,td){padding:8px 7px}
  .charts{grid-template-columns:1fr}.chart{padding:16px}.stage h3{margin-top:7px}
  .sectionhead{flex-direction:column}.sectionhead .row,select{width:100%}#runInfo{gap:8px}
 }
@@ -151,6 +155,11 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
 <div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
 <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>训练阶段</h2><span class="sub" id="count"></span></div>
 <section id="pipeline"></section>
+<section id="m5" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>M5-1 · 难负样本对齐评估</h2>
+ <span class="sub">长度 ≤ 256 · 仅用验证集调权 · 测试集已在前序实验中使用</span></div>
+ <div class="m5Grid" id="m5Metrics"></div>
+</section>
 <div class="sectionhead">
  <div class="row"><h2 class="heading"><svg class="icon"><use href="#pulse"/></svg>训练曲线</h2>
  <select id="run" aria-label="选择训练任务"></select></div><div id="runInfo"></div>
@@ -188,7 +197,9 @@ const stages = [
  ['m2','M2','SciBERT 跨模态对齐',/m2|stage2|align/i],
  ['m3a','M3A','MLP 直接映射基线',/m3a|stage3a|mlp/i],
  ['m3b','M3B','魔改 DiT/SiT 潜流生成',/m3b|stage3b|flow/i],
- ['m4','M4','化学先验与文本融合',/m4|stage4|hybrid/i]
+ ['m4','M4','化学先验与文本融合',/m4|stage4|hybrid/i],
+ ['m5_align','M5-1','难负样本对齐',/^(m5_align|stage5|stage3a_mlp_v2)/i],
+ ['m5_hybrid','M5','双记忆解码升级',/^(m5_hybrid|stage5.*hybrid)/i]
 ];
 const stageFor = name => stages.slice().reverse().find(s=>s[3].test(name))?.[0];
 const epoch = r => r?.epoch!=null ? (r.phase||'')+r.epoch : '—';
@@ -221,7 +232,8 @@ function telemetry(){
 const stageLabels={pending:'未开始',completed:'已完成',running:'训练中',stale:'缓存',snapshot:'快照'};
 function pipeline(){
  let done=0;
- $('pipeline').innerHTML=stages.map(([key,id,name])=>{
+ const visible=stages.filter(([key])=>key!=='m5_hybrid'||runs[key]||stageFor(live?.name)===key);
+ $('pipeline').innerHTML=visible.map(([key,id,name])=>{
    const local=runs[key], data=state.local.m0;
    const match=live && stageFor(live.name)===key;
    const run=match&&(live.running||!local)?live:local, m=run?.summary||{}, p=run?.progress;
@@ -231,11 +243,13 @@ function pipeline(){
      status='Completed'; kpi=n!=null?n.toLocaleString()+' 条训练样本':'数据已就绪';
    } else if(run){
      if(match && live.running) status=state.colab.online?'Running':state.colab.snapshot_at?'Snapshot':'Stale';
-     else if(local?.complete||run.scope) status='Completed';
+     else if(local?.complete||(key!=='m5_align'&&run.scope)) status='Completed';
      else status='Snapshot';
-     if(match && live.running && live.name==='stage4_eval') kpi='束搜索与三信号重排';
+     if(match && live.running && live.name==='stage5_eval_m5') kpi='检索回放与重排评估';
+     else if(match && live.running && live.name==='stage4_eval') kpi='束搜索与三信号重排';
      else if(match && live.running && live.name==='stage4_mbr') kpi='Flow 候选重编码与共识重排';
      else if(p||status==='Running') kpi='轮次 '+epoch(p||run.latest)+(p?' · '+fixed(p.batch*100/p.total_batches,0)+'%':'');
+     else if(key==='m5_align'&&m['t2m_r@1']!=null) kpi=pct(m['t2m_r@1'])+' 文→分 R@1';
      else if(m.exact_match!=null) kpi=pct(m.exact_match)+' 精确匹配率';
      else if(m['t2m_r@1']!=null) kpi=pct(m['t2m_r@1'])+' R@1';
      else if(m.flow_loss!=null||m.loss!=null) kpi=fixed(m.flow_loss??m.loss)+' 损失';
@@ -245,7 +259,52 @@ function pipeline(){
    const cls=status.toLowerCase();
    return `<article class="stage ${cls}"><div class="between"><b>${id}</b>${pill(stageLabels[cls],cls)}</div><h3>${name}</h3><p>${esc(kpi)}</p></article>`;
  }).join('');
- $('count').textContent='已完成 '+done+' / '+stages.length+' 个阶段';
+ $('count').textContent='已完成 '+done+' / '+visible.length+' 个阶段';
+}
+
+function m5Comparison(){
+ const run=runs.m5_align, data=run?.m5;
+ $('m5').hidden=!run?.complete||!data;
+ if($('m5').hidden)return;
+ const splits=[['val_len256','验证'],['test_len256','测试']];
+ const size=n=>Number.isFinite(n)?n.toLocaleString('zh-CN'):'—';
+ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${title}</h3>
+   <table><thead><tr>${headers.map(v=>'<th>'+v+'</th>').join('')}</tr></thead>
+   <tbody>${rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>
+   <p class="sub">${note}</p></article>`;
+ function change(current,base){
+   if(!Number.isFinite(current)||!Number.isFinite(base))return '—';
+   const diff=(current-base)*100, cls=diff===0?'':diff>0?'gain':'drop';
+   return `<span class="${cls}">${diff>0?'+':''}${fixed(diff,2)}</span>`;
+ }
+ const recall=splits.flatMap(([split,label])=>{
+   const r=data.retrieval[split];
+   return [['t2m','文本→分子'],['m2t','分子→文本']].map(([key,dir])=>
+     [label+' · '+dir,...[1,5,10].map(k=>pct(r[key+'_r@'+k]))]);
+ });
+ const beam=[['v1','v1 基线'],['v2_fixed','v2 固定权重'],['v2','v2 验证集调权']].map(([key,label])=>
+   [label,...splits.map(([split])=>{
+     const b=data.beam[split], exact=b[key].exact_match;
+     return pct(exact)+(key==='v1'?'':' ('+change(exact,b.v1.exact_match)+')');
+   })]);
+ const mlp=['v1','v2'].map(key=>{
+   const m=data.mlp[key];
+   return [key,fixed(m.latent_mse),fixed(m.morgan_fts),pct(m.exact_match)];
+ });
+ const scope=splits.map(([s,label])=>label+'集 '+size(data.retrieval[s].count)).join(' · ');
+ const beamScope=splits.map(([s,label])=>label+'集 '+size(data.beam[s].v1.count));
+ const weights=arm=>['lm','align','mbr'].map(k=>data.weights?.[arm]?.[k]);
+ const before=weights('fixed'), after=weights('tuned');
+ let note='精确匹配率 · 括号内为相对 v1 的变化（百分点）';
+ if([...before,...after].every(Number.isFinite)){
+   const same=before.every((v,i)=>v===after[i]);
+   note+='<br>语言模型 / 对齐 / 共识：'+before.join(' / ')+(same?'（调权后不变）':' → '+after.join(' / '));
+ }
+ $('m5Metrics').innerHTML=
+   table('Stage 2 v2 · 双向检索',['全量候选','R@1','R@5','R@10'],recall,scope)+
+   table('M4-B · Beam=8 重排',['对齐器',...beamScope],beam,note)+
+   table('Stage 3A · MLP 直接映射',['模型','MSE ↓','Morgan ↑','精确匹配率 ↑'],mlp,
+         '验证集 '+size(data.mlp.v2.count)+' · 各版本最佳检查点');
 }
 
 function comparison(){
@@ -254,7 +313,7 @@ function comparison(){
  $('rows').innerHTML=entries.map(([name,r,isLive])=>{
    const s=r.summary, label=isLive?(state.colab.online?'Colab':state.colab.snapshot_at?'本地快照':'缓存')+' · ':'';
    const testLabel=name==='m4'?'测试集 · Beam=8 三信号加权':'测试集';
-   const scope=({test:testLabel,val_all:'完整验证集',val_len256:'验证集（长度 ≤ 256）',validation:'验证集',val:'验证集'})[r.scope]||r.scope||(s.eval_epoch!=null?'评估轮次 '+(s.eval_phase||'')+s.eval_epoch:'');
+   const scope=({test:testLabel,test_len256:'测试集（长度 ≤ 256）',val_all:'完整验证集',val_len256:'验证集（长度 ≤ 256）',validation:'验证集',val:'验证集'})[r.scope]||r.scope||(s.eval_epoch!=null?'评估轮次 '+(s.eval_phase||'')+s.eval_epoch:'');
    const values=[epoch(r.latest),fixed(s.loss??s.flow_loss),pct(s.exact_match),fixed(s.morgan_fts),fixed(s.maccs_fts),
                  pct(s.validity),...[1,5,10].map(k=>pct(s['t2m_r@'+k])),fixed(s.mu_std),s.active_dims??'—'];
    return `<tr class="${isLive?'active':''}"><td>${esc(label+name)}<span class="sub">${esc(scope)}</span></td>${values.map(v=>'<td>'+esc(v)+'</td>').join('')}</tr>`;
@@ -378,7 +437,7 @@ function charts(){
 function selectRun(){
  selected=$('run').value===':live'?live:runs[$('run').value];
  const r=selected, p=r?.progress, row=p||r?.latest, info=[];
- if(row?.phase)info.push('阶段 <b>'+esc(row.phase)+'</b>');
+ if(row?.phase)info.push('阶段 <b>'+esc(({broad:'广域对齐',hard:'难负样本微调'})[row.phase]||row.phase)+'</b>');
  if(row?.epoch!=null)info.push('轮次 <b>'+esc(row.epoch)+(r.planned_epochs?' / '+esc(r.planned_epochs):'')+'</b>');
  if(p){
    info.push(`批次 <b>${esc(p.batch)} / ${esc(p.total_batches)}</b><div class="bar"><i style="width:${widthPct(p.batch/p.total_batches*100)}"></i></div>`);
@@ -397,7 +456,7 @@ function render(snapshot){
      if(Number.isFinite(v)){point[key]=v;if(!r.scope)r.summary[key]=v;}
    }
  }
- telemetry();pipeline();comparison();
+ telemetry();pipeline();m5Comparison();comparison();
  const selector=$('run'), prev=selector.value, names=Object.keys(runs);
  const options=names.map(name=>new Option('本地 · '+name,name));
  if(state.colab.enabled||live)options.unshift(new Option((state.colab.snapshot_at?'Colab 本地快照':'Colab 实时任务')+(live?.name?' · '+live.name:''),':live'));

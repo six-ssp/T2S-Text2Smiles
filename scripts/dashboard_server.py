@@ -97,6 +97,38 @@ def summarize(report, history):
                 samples=pairs, best_epoch=report.get("best_epoch"), scope=scope)
 
 
+def m5_comparison(report):
+    """Keep paired beam scores, full retrieval and best-MLP validation separate."""
+    def section(*path):
+        row = report
+        for key in path:
+            row = row.get(key)
+            if not isinstance(row, dict):
+                return {}
+        return row
+
+    def scores(*path):
+        row = section(*path)
+        result = metrics(row)
+        for key in ("count", "latent_mse"):
+            value = number(row.get(key))
+            if value is not None:
+                result[key] = value
+        return result
+
+    def weights(arm):
+        row = section("beam", "val_len256", arm)
+        return {key: number(row.get(key)) for key in ("lm", "align", "mbr")}
+
+    splits = ("val_len256", "test_len256")
+    return dict(
+        retrieval={s: scores("retrieval", "v2", s, "full") for s in splits},
+        beam={s: {v: scores("beam", s, v) for v in ("v1", "v2_fixed", "v2")} for s in splits},
+        weights=dict(fixed=weights("fixed_weights"), tuned=weights("weights")),
+        mlp={v: scores("mlp_" + v, "val_len256") for v in ("v1", "v2")},
+    )
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -123,7 +155,24 @@ def load_artifacts(root):
         history = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
         run = summarize(report, history)
         run["complete"] = not ("bests" in report and "best_sha256" not in report)
-        runs[path.parent.name] = run
+        name = path.parent.name
+        if name == "m5_align":
+            comparison = run["m5"] = m5_comparison(report)
+            # The aligner also writes metrics.json before the paired evaluation.
+            run["complete"] = (
+                all("t2m_r@1" in r for r in comparison["retrieval"].values())
+                and all("exact_match" in r for split in comparison["beam"].values() for r in split.values())
+                and all("latent_mse" in r for r in comparison["mlp"].values())
+            )
+            val = comparison["retrieval"]["val_len256"]
+            if val:
+                run["summary"].update(val)
+                run["scope"] = "val_len256"
+        elif name == "m5_hybrid" and isinstance(report.get("test_len256"), dict) and not report.get("test"):
+            test = metrics(report["test_len256"])
+            if "exact_match" in test:
+                run.update(summary=test, scope="test_len256")
+        runs[name] = run
     # pull_artifacts.sh places the v1 diagnostic beside v2, not in the v1 folder.
     if diag and "m1" in runs:
         for key, value in metrics({"latent": diag.get("latent")}).items():

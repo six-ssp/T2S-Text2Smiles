@@ -30,7 +30,7 @@ def consensus(groups):
 
 
 @torch.inference_mode()
-def reencode(data, groups, text):
+def reencode(data, groups, text, *, return_latents=False):
     """Canonical SELFIES only. Never truncate a graph to manufacture a cosine."""
     unique = list(dict.fromkeys(s for row in groups for s in row if s))
     rows = [dict(smiles=s, selfies=sf) for s in unique if (sf := smiles_to_selfies(s))]
@@ -47,7 +47,14 @@ def reencode(data, groups, text):
     cos = F.cosine_similarity(vectors[idx], text[:, None].float(), dim=-1)
     if not torch.isfinite(cos).all():
         raise FloatingPointError("Bad re-encoded cosine")
-    return cos.cpu(), idx.ne(0).cpu()
+    result = cos.cpu(), idx.ne(0).cpu()
+    if return_latents:
+        # Preserve the exact M4 re-encoding batch layout for later projector swaps.
+        # Index zero denotes a failed encoding, not a valid zero latent.
+        width = data.cfg["alignment"]["chem_in_dim"]
+        latents = z.flatten(1).cpu() if kept else torch.empty(0, width)
+        return (*result, dict(z_norm=latents, index=idx.cpu()))
+    return result
 
 
 def pick(groups, cos, usable, scores):

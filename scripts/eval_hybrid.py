@@ -20,7 +20,7 @@ GRID = [dict(lm=x, align=1., mbr=y) for x in (.025, .1, .25, .5, 1., 2.)
         for y in (.1, .25, .5, 1., 2.)]
 
 
-def decode(h, ds, count, beam, drop=False):
+def decode(h, ds, count, beam, drop=False, *, return_latents=False):
     data, tok = h.data, h.data.tok
     # Bucket using prompt length only. Never use target lengths for inference.
     order = sorted(range(count), key=lambda i: len(ds["tokens"][i]))
@@ -36,8 +36,8 @@ def decode(h, ds, count, beam, drop=False):
             chunks.append(lp.cpu())
             if count > 512 and i % 10 == 0:
                 emit(beam=beam, batches=i+1)
-    cos, ok = reencode(data, groups, ds["text"][:count])
-    return groups, cos, ok, torch.cat(chunks)[torch.tensor(order).argsort()], consensus(groups)
+    cos, ok, *extra = reencode(data, groups, ds["text"][:count], return_latents=return_latents)
+    return groups, cos, ok, torch.cat(chunks)[torch.tensor(order).argsort()], consensus(groups), *extra
 
 
 def choose(bank, weights=None):

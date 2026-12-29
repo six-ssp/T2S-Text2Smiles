@@ -87,6 +87,56 @@ def test_m4_live_and_final(tmp_path):
     assert run["history"][0]["maccs_fts"] == .5
 
 
+def test_m5_paired_evaluation(tmp_path):
+    path = tmp_path / "m5_align/metrics.json"
+    path.parent.mkdir()
+    val, test = "val_len256", "test_len256"
+    report = dict(history=[dict(epoch=25, phase="hard", **{"t2m_r@1": .6})],
+                  val_len256={"t2m_r@1": .6}, val_512={"v2": {"exact_match": .9}})
+    path.write_text(json.dumps(report))
+    assert not dash.load_artifacts(tmp_path)["runs"]["m5_align"]["complete"]
+
+    def retrieval(n, r1):
+        return dict(full={"count": n, "t2m_r@1": r1, "t2m_r@5": .9, "t2m_r@10": .94,
+                          "m2t_r@1": .65, "m2t_r@5": .91, "m2t_r@10": .95},
+                    retrieval_64={"t2m_r@1": .99})
+
+    def beam(n, exact):
+        return dict(v1=dict(count=n, exact_match=.15), v2_fixed=dict(count=n, exact_match=exact),
+                    v2=dict(count=n, exact_match=.17), sweep=[{"exact_match": 1}],
+                    fixed_weights=dict(lm=.25, align=1, mbr=.5), weights=dict(lm=.1, align=1, mbr=.5))
+
+    report.update(retrieval={"v2": {val: retrieval(3274, .6), test: retrieval(3273, .61)}},
+                  beam={val: beam(512, .16), test: beam(3273, .14)},
+                  mlp_v1={val: dict(count=3274, latent_mse=.44, morgan_fts=.30, exact_match=.01)},
+                  mlp_v2={val: dict(count=3274, latent_mse=.42, morgan_fts=.31, exact_match=.02),
+                          "history": [{"epoch": 60, "val_mse": .4}]})
+    path.write_text(json.dumps(report))
+    run = dash.load_artifacts(tmp_path)["runs"]["m5_align"]
+    assert run["complete"] and run["scope"] == val
+    assert run["summary"]["t2m_r@1"] == .6 and "exact_match" not in run["summary"]
+    assert run["latest"]["epoch"] == 25
+    data = run["m5"]
+    assert data["retrieval"][test] == report["retrieval"]["v2"][test]["full"]
+    assert data["beam"][val]["v1"]["count"] == 512
+    assert data["beam"][test]["v2_fixed"]["exact_match"] == .14
+    assert data["beam"][test]["v2"]["exact_match"] == .17
+    assert data["weights"]["fixed"] == dict(lm=.25, align=1, mbr=.5)
+    assert data["weights"]["tuned"] == dict(lm=.1, align=1, mbr=.5)
+    assert data["mlp"]["v1"]["latent_mse"] == .44
+    assert data["mlp"]["v2"] == report["mlp_v2"][val]
+
+
+def test_m5_hybrid_independent_of_alignment(tmp_path):
+    path = tmp_path / "m5_hybrid/metrics.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(dict(test_len256={"exact_match": .2}, test_rdkit={"exact_match": .1})))
+    runs = dash.load_artifacts(tmp_path)["runs"]
+    assert "m5_align" not in runs
+    assert runs["m5_hybrid"]["scope"] == "test_len256"
+    assert runs["m5_hybrid"]["summary"]["exact_match"] == .2
+
+
 def test_artifacts(tmp_path):
     def save(rel, value):
         path = tmp_path / rel
@@ -264,6 +314,8 @@ def test_offline_http(tmp_path, monkeypatch):
                           "化学空间基线", "化学空间升级", "SciBERT 跨模态对齐",
                           "MLP 直接映射基线", "魔改 DiT/SiT 潜流生成", "远程终端日志",
                           "精确重建率 (Exact Match)", "指纹相似度 (Morgan FTS)",
+                          "M5-1 · 难负样本对齐评估", "Stage 2 v2 · 双向检索", "M4-B · Beam=8 重排",
+                          "v2 固定权重", "v2 验证集调权", "Stage 3A · MLP 直接映射", "MSE ↓",
                           "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html
