@@ -25,7 +25,8 @@ epoch=2 batch=1/203 loss=1.5
 __CHECKPOINTS__
 """
     def command(cmd, **kwargs):
-        assert "flock" in cmd and "4.5" in cmd
+        assert "flock" in cmd and "15" in cmd
+        assert "echo; echo __CHECKPOINTS__" in cmd[-1]
         return subprocess.CompletedProcess(cmd, 0, stdout=output)
 
     monkeypatch.setattr(dash.subprocess, "run", command)
@@ -267,6 +268,7 @@ def test_offline_http(tmp_path, monkeypatch):
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html
             assert "https://" not in html and "<script src" not in html
+            assert "化学先验与文本融合" in html and "Beam=8 三信号加权" in html
             assert request("/health") == {"status": "ok"}
             state = request("/api/state")
             assert not state["colab"]["enabled"] and not state["colab"]["error"]

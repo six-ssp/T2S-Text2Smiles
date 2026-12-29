@@ -7,13 +7,17 @@ import tempfile
 
 import torch
 
-from eval_onmanifold_rerank import both, metrics, pick, quality, reencode
-from sample_and_eval import Evaluation, PROMPTS
+from eval_onmanifold_rerank import (both, consensus, metrics, oracle_metrics, pick, quality,
+                                    reencode, trace_path)
+from sample_and_eval import Evaluation, PROMPTS, fp, similarity
 from stage3 import Stage3, emit, read_pt, vae
 from train_hybrid_decoder import Hybrid, train
 from train_align import features
 
-BETAS = [0., .25, .5, 1., 2.]
+# Relative weights on raw logp / length**0.6, cosine and MBR.
+# The pure LM is a separate control; all three signals participate in this arm.
+GRID = [dict(lm=x, align=1., mbr=y) for x in (.025, .1, .25, .5, 1., 2.)
+        for y in (.1, .25, .5, 1., 2.)]
 
 
 def decode(h, ds, count, beam, drop=False):
@@ -33,14 +37,31 @@ def decode(h, ds, count, beam, drop=False):
             if count > 512 and i % 10 == 0:
                 emit(beam=beam, batches=i+1)
     cos, ok = reencode(data, groups, ds["text"][:count])
-    return groups, cos, ok, torch.cat(chunks)[torch.tensor(order).argsort()]
+    return groups, cos, ok, torch.cat(chunks)[torch.tensor(order).argsort()], consensus(groups)
 
 
-def choose(bank, beta):
-    groups, cos, ok, logp = bank
-    if not beta:  # pure beam, including any invalid top prediction
+def choose(bank, weights=None):
+    groups, cos, ok, logp, mbr = bank
+    if weights is None:  # pure beam, including any invalid top prediction
         return [row[0] for row in groups], cos[:, 0]
-    return pick(groups, cos, ok, logp + beta*cos)
+    score = weights["lm"]*logp + weights["align"]*cos + weights["mbr"]*mbr
+    return pick(groups, cos, ok, score)
+
+
+def grid_search(bank, refs):
+    # Score only the selection metrics here. Cache repeated graph comparisons.
+    scores = []
+    for row, gold in zip(bank[0], refs, strict=True):
+        ref = fp(gold)
+        scores.append({s: similarity(fp(s), ref) for s in set(row)})
+    sweep = []
+    for weights in GRID:
+        pred, _ = choose(bank, weights)
+        hits = sum(a == b for a, b in zip(pred, refs, strict=True))
+        morgan = sum(row[s] for row, s in zip(scores, pred, strict=True))/len(refs)
+        sweep.append(dict(weights=weights, exact_count=hits, exact_match=hits/len(refs),
+                          morgan_fts=morgan))
+    return sweep
 
 
 def precision_audit(data, split, mlp, flow):
@@ -65,9 +86,9 @@ def validation(h, ev):
     ds = h.prepare("val_len256", split)
     refs = ds["refs"][:512]
 
-    def evaluate(bank, beta=0.):
-        pred, cos = choose(bank, beta)
-        return metrics(data, pred, refs, cos)
+    def evaluate(bank, weights=None):
+        pred, cos = choose(bank, weights)
+        return metrics(data, pred, refs, cos, full=True)
 
     greedy = evaluate(decode(h, ds, len(refs), 1))
     dropped = evaluate(decode(h, ds, len(refs), 1, True))
@@ -77,17 +98,21 @@ def validation(h, ev):
     flow = evaluate(decode(h, ds, len(refs), 1))
     diagnostic = precision_audit(data, split, prior, ds["prior"])
     ds["prior"] = prior
+    beam5 = evaluate(decode(h, ds, len(refs), 5))
     beams = decode(h, ds, len(refs), h.c["beam_size"])
-    sweep = [dict(beta=b, **evaluate(beams, b)) for b in BETAS]
-    beta = max(sweep, key=quality)["beta"]
-    emit(beta=beta, hits=[r["exact_count"] for r in sweep], greedy=greedy, text_only=dropped)
-    return dict(greedy=greedy, text_only=dropped, flow=flow, sweep=sweep, beta=beta,
+    sweep = grid_search(beams, refs)
+    weights = max(sweep, key=quality)["weights"]
+    weighted = evaluate(beams, weights)
+    emit(weights=weights, weighted=weighted, greedy=greedy, text_only=dropped)
+    return dict(greedy=greedy, text_only=dropped, flow=flow, sweep=sweep, weights=weights,
+                beam5=beam5, beam8=evaluate(beams), weighted=weighted,
+                oracle8=oracle_metrics(beams[0], refs),
                 unscored_beams=int((~beams[2]).sum()), precision=diagnostic)
 
 
 def baseline_cosines(data, ev, m3, ds):
     """Score saved predictions only. M3's mean_align_cos is a different, pre-decode score."""
-    trace = read_pt(ev.folder / "heldout.pt")
+    trace = read_pt(trace_path(ev))
     if trace["gold"] != ds["refs"] or trace["lock"] != m3["lock"]:
         raise ValueError("M3 prediction order or lock changed")
     groups = list(zip(*vae.batches(trace["pred"], len(ds["refs"])), strict=True))
@@ -98,7 +123,7 @@ def baseline_cosines(data, ev, m3, ds):
             row["mean_reenc_align_cos"] = cos[:, i].double().sum().item()/row["count"]
 
 
-def probes(h, beta, m3):
+def probes(h, weights, m3):
     data = h.data
     # h.align.text shares the *adapted* tower. Use the original frozen M2 for prior/ranking.
     from train_align import Alignment
@@ -109,7 +134,7 @@ def probes(h, beta, m3):
     dummy = torch.zeros(len(tokens), data.cfg["alignment"]["chem_in_dim"])
     text = torch.cat([r["e_text"] for r in features(locked, data, tokens, dummy)]).to(data.device)
     ds = dict(tokens=tokens, text=text, prior=h.predict(text))
-    smiles, cos = choose(decode(h, ds, len(tokens), h.c["beam_size"]), beta)
+    smiles, cos = choose(decode(h, ds, len(tokens), h.c["beam_size"]), weights)
     if [r["prompt"] for r in m3] != PROMPTS:
         raise ValueError("M3 probes changed")
     return [dict(prompt=p, flow=old["smiles"], hybrid=s, mean_reenc_align_cos=a)
@@ -120,7 +145,7 @@ def probes(h, beta, m3):
 def run(data):
     h, ev = Hybrid(data), Evaluation(data)
     folder = data.root / "runs/stage4_eval"
-    lock, path = folder / "beta.json", folder / "metrics.json"
+    lock, path = folder / "weights.json", folder / "metrics.json"
     if path.exists():
         raise FileExistsError("Already scored; use metrics.json")
     report = json.loads(h.report.read_text())
@@ -137,9 +162,9 @@ def run(data):
     if not lock.exists():
         vae.write_json(lock, dict(best_sha256=report["best_sha256"], **validation(h, ev)))
     val = json.loads(lock.read_text())
-    beta = val["beta"]
-    if (val["best_sha256"] != report["best_sha256"] or beta != max(val["sweep"], key=quality)["beta"]
-            or [r["beta"] for r in val["sweep"]] != BETAS):
+    weights = val["weights"]
+    if (val["best_sha256"] != report["best_sha256"] or weights != max(val["sweep"], key=quality)["weights"]
+            or [r["weights"] for r in val["sweep"]] != GRID):
         raise ValueError("Validation lock mismatch")
     if data.smoke:
         m3 = dict(demos=[dict(prompt=p, smiles="C") for p in PROMPTS])
@@ -155,15 +180,17 @@ def run(data):
         baseline_cosines(data, ev, m3, ds)
     refs = ds["refs"]
     result = dict(report, val_512=val, m4a=a, retrieval=m3.get("retrieval"), test_previously_seen=True)
-    for name, k, b in [("greedy", 1, 0.), ("beam", h.c["beam_size"], beta)]:
-        bank = decode(h, ds, len(refs), k)
+    for name, k, b in [("greedy", 1, None), ("beam_raw", h.c["beam_size"], None),
+                       ("beam", h.c["beam_size"], weights)]:
+        if b is None:  # raw and weighted share exactly the same decoded beams
+            bank = decode(h, ds, len(refs), k)
         rows = both(data, choose(bank, b), refs, missing)
         for key, scores in rows.items():
             if key not in result:
                 result[key] = dict(m3.get(key, {}), m4a=a.get(key))
             result[key][name] = scores
             emit(model=name, split=key, **scores)
-    result["probes"] = probes(h, beta, m3["demos"])
+    result["probes"] = probes(h, weights, m3["demos"])
     result["test"] = result["test_len256"]["beam"]  # dashboard summary
     vae.write_json(path, result)
     return result

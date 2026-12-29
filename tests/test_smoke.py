@@ -394,6 +394,28 @@ def test_m3_diversity_and_split_guard(monkeypatch, tmp_path):
     assert score["valid_only"]["morgan_fts"] == 1 and score["novelty"] == 0
 
 
+def test_m4_metadata_restore(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from cache_latents import restore_metadata
+    from train_chem_vae import write_json
+
+    runs = tmp_path / "runs"
+    m2 = {"frozen": {"sha256": "a"}, "best_sha256": "b"}
+    lock = {"provenance": {"stage1_sha256": "a", "stage2_sha256": "b"}}
+    m3 = dict(lock=lock, training={"stage3a_mlp": {"epoch": 1}, "stage3b_flow": {"epoch": 2}},
+              sweep=[], rerank={}, diversity={}, val_oracle={}, test_rdkit={"excluded": 27})
+    write_json(runs / "stage2_align/metrics.json", m2)
+    write_json(runs / "stage3_eval/metrics.json", m3)
+    restore_metadata(tmp_path)
+    restore_metadata(tmp_path)
+    restored = json.loads((runs / "stage3_eval/lock.json").read_text())
+    assert restored["lock"] == lock and "test_rdkit" not in restored
+    assert json.loads((runs / "stage3b_flow/metrics.json").read_text()) == {"epoch": 2}
+    write_json(runs / "stage1_vae_v2/frozen.json", {"sha256": "different"})
+    with pytest.raises(ValueError, match="Refusing"):
+        restore_metadata(tmp_path)
+
+
 def test_m4_rerank(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     from eval_onmanifold_rerank import consensus, pick
@@ -433,9 +455,9 @@ def test_hybrid_decoder(monkeypatch):
     torch.testing.assert_close(model.memory(ids, mask, None)[0][:, :3], mem[:, :3])
     greedy = model.decode_greedy(ids, mask, z, 1, 2)
     torch.testing.assert_close(greedy, model.decode_beam(ids, mask, z, 1, 2, 1)[0][:, 0])
-    seq, scores = model.decode_beam(ids, mask, z, 1, 2)
-    assert scores.shape == (2, 5) and (scores[:, :-1] >= scores[:, 1:]).all()
-    for j in range(5):
+    seq, scores = model.decode_beam(ids, mask, z, 1, 2, beam_size=8)
+    assert scores.shape == (2, 8) and (scores[:, :-1] >= scores[:, 1:]).all()
+    for j in range(8):
         tokens = seq[:, j, 1:]
         logits = model(ids, mask, z, seq[:, j, :-1])
         lp = logits.log_softmax(-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
@@ -445,6 +467,25 @@ def test_hybrid_decoder(monkeypatch):
 
 def test_hybrid_training():
     run_script("train_hybrid_decoder.py", "--smoke-test")
+
+
+def test_three_signals(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    from eval_hybrid import choose, grid_search, GRID
+    from eval_onmanifold_rerank import consensus, oracle_metrics
+
+    groups = [["CO", "CC", "CC", "N", ""]]
+    cos = torch.tensor([[.1, .2, .2, .9, 10.]])
+    bank = (groups, cos, torch.tensor([[True]*4+[False]]),
+            torch.tensor([[-.1, -.2, -.3, -.4, -.5]]), consensus(groups))
+    assert choose(bank)[0] == ["CO"]
+    assert choose(bank, dict(lm=.1, align=1, mbr=.1))[0] == ["N"]
+    assert choose(bank, dict(lm=.1, align=.1, mbr=1))[0] == ["CC"]
+    assert choose(bank, dict(lm=10, align=.1, mbr=.1))[0] == ["CO"]
+    sweep = grid_search(bank, ["N"])
+    assert len(sweep) == len(GRID) and max(r["exact_count"] for r in sweep) == 1
+    oracle = oracle_metrics(groups, ["N"])
+    assert oracle["exact_count"] == oracle["morgan_fts"] == oracle["maccs_fts"] == 1
 
 
 def test_hybrid_evaluation():

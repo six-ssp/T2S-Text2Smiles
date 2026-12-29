@@ -6,11 +6,13 @@ import tempfile
 from pathlib import Path
 
 import torch
+from rdkit import Chem
+from rdkit.Chem import MACCSkeys
 from torch.nn import functional as F
 
 from sample_and_eval import Evaluation, fcd, fp, oracle_diagnostics, quality, similarity
 from select_stage1 import encoder
-from stage2_data import encode
+from stage2_data import atomic_save, encode
 from stage3 import Stage3, emit, read_pt, vae
 from t2s.utils.chemistry import smiles_to_selfies
 
@@ -54,6 +56,20 @@ def pick(groups, cos, usable, scores):
     return [row[k] for row, k in zip(groups, j.tolist(), strict=True)], cos[torch.arange(len(j)), j]
 
 
+def oracle_metrics(groups, refs):
+    """Independent reference-aware ceilings, not a deployable joint selector."""
+    hits = sum(gold in row for row, gold in zip(groups, refs, strict=True))
+    result = dict(exact_count=hits, count=len(refs), exact_match=hits/len(refs))
+    for name, fingerprint in (("morgan_fts", fp),
+                              ("maccs_fts", lambda s: MACCSkeys.GenMACCSKeys(Chem.MolFromSmiles(s)))):
+        total = 0.
+        for row, gold in zip(groups, refs, strict=True):
+            ref = fingerprint(gold)
+            total += max((similarity(fingerprint(s), ref) for s in set(row) if s), default=0.)
+        result[name] = total/len(refs)
+    return result
+
+
 def metrics(data, pred, refs, cos, missing=(), full=False):
     outputs, gold = pred + [""]*len(missing), refs + list(missing)
     row = vae.evaluate_smiles_predictions(outputs, gold, compute_fcd=False)
@@ -74,6 +90,30 @@ def both(data, chosen, refs, missing):
             for key, extra in (("test_len256", []), ("test_rdkit", missing))}
 
 
+def restore_trace(ev, split, z, idx, text):
+    """Regenerate the exact M3 joint decode layout from this same candidate bank."""
+    old = json.loads(ev.metrics.read_text())
+    with ev.data.amp():
+        mlp = ev.mlp(text).float()
+    columns = torch.stack((mlp, z[:, 0], z[torch.arange(len(z)), idx]))
+    pred = ev.data.decode(columns.flatten(0, 1))
+    refs = split["smiles"]
+    for name, chunk in zip(("mlp", "flow_1", "flow_8"), vae.batches(pred, len(refs)), strict=True):
+        row = metrics(ev.data, chunk, refs, torch.zeros(len(refs)))
+        for key in ("exact_count", "validity", "bleu4", "morgan_fts", "maccs_fts", "rdk_fts"):
+            if abs(row[key]-old["test_len256"][name][key]) > 1e-10:
+                raise ValueError(f"M3 replay drift: {name} {key}={row[key]}")
+        emit(replayed=name, exact=row["exact_count"])
+    saved = dict(lock=old["lock"], gold=refs, z=columns.cpu(), pred=pred)
+    atomic_save(saved, ev.folder / "m4_replay.pt")
+    return saved
+
+
+def trace_path(ev):
+    path = ev.folder / "heldout.pt"
+    return path if path.exists() else ev.folder / "m4_replay.pt"
+
+
 def bank(ev, split, validation):
     # M3 ran val as 1 + 7, test as 8. Preserve FP16 batch boundaries.
     n = 512 if validation else None
@@ -92,7 +132,10 @@ def bank(ev, split, validation):
         groups = list(vae.batches(decoded, 8))
     _, idx, _ = ev.rank(z, text)
     if not validation and not ev.data.smoke:
-        saved = read_pt(ev.folder / "heldout.pt")
+        path = trace_path(ev)
+        saved = read_pt(path) if path.exists() else restore_trace(ev, split, z, idx, text)
+        if saved["lock"] != json.loads(ev.lockfile.read_text())["lock"]:
+            raise ValueError("Replay lock mismatch")
         expected = saved["z"][1:]
         actual = torch.stack((z[:, 0], z[torch.arange(len(z)), idx])).cpu()
         if saved["gold"] != split["smiles"] or not torch.equal(expected, actual):
@@ -106,6 +149,25 @@ def bank(ev, split, validation):
         emit(m3_saved_columns_restored=changes)
     cos, ok = reencode(ev.data, groups, text)
     return groups, idx.cpu(), cos, ok, consensus(groups)
+
+
+def scaling(ev, split, refs, groups, cos, ok, alpha):
+    extra = ev.generate(split, 8, dict(solver="heun", cfg_scale=3., num_steps=ev.steps),
+                        42000, len(refs), start=8)
+    rows = list(vae.batches(ev.data.decode(extra.flatten(0, 1)), 8))
+    more_cos, more_ok = reencode(ev.data, rows, split["e_text"][:len(refs)])
+    all_rows = [a+b for a, b in zip(groups, rows, strict=True)]
+    scores = torch.cat((cos, more_cos), 1)
+    mask = torch.cat((ok, more_ok), 1)
+    results = {}
+    for n in (1, 8, 16):
+        prefix = [r[:n] for r in all_rows]
+        c, valid = scores[:, :n], mask[:, :n]
+        pred, align = pick(prefix, c, valid, alpha*c+(1-alpha)*consensus(prefix))
+        results[str(n)] = dict(oracle=oracle_metrics(prefix, refs), unscored=int((~valid).sum()),
+                               reranked=metrics(ev.data, pred, refs, align, full=True))
+        emit(n=n, **results[str(n)])
+    return results
 
 
 @torch.inference_mode()
@@ -140,12 +202,14 @@ def run(data):
         report = dict(alpha=max(sweep, key=quality)["alpha"], sweep=sweep, oracle=oracle,
                       baselines=baselines, sha256=ev.hashes, provenance=data.provenance,
                       val_unscored=int((~ok).sum()), val_seed=42000, test_seed=73000)
+        report["scaling"] = scaling(ev, val, refs, groups, cos, ok, report["alpha"])
         vae.write_json(lock, report)
         emit(alpha=report["alpha"], picked=[r["exact_count"] for r in sweep], oracle=oracle)
         del val
     report = json.loads(lock.read_text())
     a = report["alpha"]
     if (report["sha256"] != ev.hashes or report["provenance"] != data.provenance or
+            set(report.get("scaling", {})) != {"1", "8", "16"} or
             a != max(report["sweep"], key=quality)["alpha"]):
         raise ValueError("Stale alpha lock")
     test, missing = ev.test_data()

@@ -67,7 +67,7 @@ def tiny_data():
     from selfies import encoder
 
     train = [dict(smiles=s, selfies=encoder(s), views=[encoder(s[::-1])])
-             for s in ("CCO", "CCN", "CCCO", "CCCN", "CCCCO", "CCCCN", "CO", "CN")]
+             for s in ("CCO", "CCN", "CCCF", "CCCS", "CCCCO", "CCCCP", "CO", "CN")]
     val = [dict(smiles=s, selfies=encoder(s)) for s in ("CCOC", "CCNC", "CCCCCO")]
     return MoleculeTokenizer().fit(r["selfies"] for r in train), train, val, {}
 

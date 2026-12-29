@@ -1,22 +1,68 @@
 # T2S-Text2Smiles
 
-**Text-Guided Molecule (SMILES) Generation via Aligned Chemical Latent Space & Conditional Rectified Flow**
+**Text-to-SMILES with aligned chemical latents, rectified flow and dual-memory decoding**
 
-A clean, zero-leakage, single-GPU (**Colab T4 15GB**) reproducible framework for text-to-SMILES generation:
-1. **Stage 1 — Compact Chemical Latent Space (`ChemVAE`)**: Perceiver-bottleneck Transformer VAE mapping molecules (SELFIES or SMILES) to a smooth, permutation-aware latent space $z_{\text{mol}} \in \mathbb{R}^{K \times d}$ (default $32 \times 24 = 768$ dims) with KL regularization + SMILES-enumeration invariance.
-2. **Stage 2 — Explicit Chemical ↔ Text Alignment (`ChemTextAligner`)**: Symmetric InfoNCE (CLIP-style) alignment between the chemical latent space and a **pure scientific text encoder** (`allenai/scibert_scivocab_uncased`, zero downstream SMILES leakage).
+Single-GPU (**Colab T4 15GB**) text-to-SMILES generation with InChIKey-disjoint training and evaluation:
+1. **Stage 1 — Compact Chemical Latent Space (`ChemVAE`)**: Perceiver-bottleneck Transformer VAE mapping molecules (SELFIES or SMILES) to a compact latent space $z_{\text{mol}} \in \mathbb{R}^{K \times d}$ (default $32 \times 24 = 768$ dims) with KL regularization + SMILES-enumeration invariance.
+2. **Stage 2 — Explicit Chemical ↔ Text Alignment (`ChemTextAligner`)**: Symmetric InfoNCE (CLIP-style) alignment between the chemical latent space and a **pure scientific text encoder** (`allenai/scibert_scivocab_uncased`, no caption-to-SMILES fine-tuned initialization).
 3. **Stage 3A — Direct Mapping Baseline (`DirectMLPProjector`)**: Deterministic projection from SciBERT space into chemical latent space (used to measure Modality Gap & One-to-Many Collapse).
 4. **Stage 3B — Conditional Rectified Flow Prior (`ConditionalRectifiedFlow`)**: Straight-path Flow Matching with AdaLN + Cross-Attention + Classifier-Free Guidance (CFG), sampling diverse chemical latents in **30–50 ODE steps**, followed by frozen decoding to canonical SMILES and optional **Stage-2 alignment reranking (Best-of-N)**.
+5. **M4 — Decoded candidate consensus and hybrid generation**: rank eight Flow samples using re-encoded chemistry and Morgan consensus, or let the pretrained decoder attend jointly to a predicted MLP prior and live SciBERT tokens.
+
+See [the end-to-end results](docs/RESULTS.md) for both test denominators, the chemical-prior ablation, validation locks and eight hand-written probes. M4 reuses the **previously viewed M3 test set**; it is not an independent holdout.
 
 ---
 
+## Results at a glance
+
+**504/3,273 eligible test prompts (15.40%)** and **504/3,300 full prompts
+(15.27%)** matched exactly with the hybrid decoder and weighted Beam=8.
+The same eight beams scored by language likelihood alone yielded 479
+matches. For a different trade-off, weighted Flow produced fewer matches
+but higher novelty (91.45% vs 61.16%). Novelty here is relative to ChEBI
+training strings. Do not compare reconstruction, retrieval and generation
+percentages as though they were the same task.
+
+| Stage | Task and scope | Outcome | Second measure | Note |
+|:---|---:|---:|---:|---:|
+| M0 | Filtered training | 26,252 rows | 0 shared keys | 26,015 length eligible |
+| M1-v1 | Reconstruction · val 3,274 | 42.36% exact | .7173 Morgan | Original VAE |
+| M1-v2 B | Reconstruction · val 3,274 | 87.02% exact | .9414 Morgan | Phase B epoch 5 |
+| M1-v2 A | Reconstruction · val 3,274 | 88.64% exact | .9492 Morgan | Locked Phase A EMA |
+| M2 | Retrieval · test 3,273 | 63.49% T→M R@1 | 63.21% M→T R@1 | Paired-row retrieval |
+| M3A MLP | Generation · test 3,273 | 45 (1.37%) | 0.3069 Morgan | 2.8177 FCD |
+| M3B Flow ×1 | Generation · test 3,273 | 113 (3.45%) | 0.3236 Morgan | 3.8455 FCD |
+| M3B Flow ×8 raw | Generation · test 3,273 | 100 (3.06%) | 0.3185 Morgan | 3.8610 FCD |
+| M4-A Flow ×8 weighted | Generation · test 3,273 | 166 (5.07%) | 0.3808 Morgan | 2.8450 FCD |
+| M4-A Flow ×8 weighted | Generation · val 512 | 20 (3.91%) | 0.3910 Morgan | 4.5730 FCD |
+| M4-A Flow ×16 weighted | Generation · val 512 | 20 (3.91%) | 0.3994 Morgan | 4.2671 FCD |
+| M4-B greedy | Generation · test 3,273 | 430 (13.14%) | 0.5378 Morgan | 0.8750 FCD |
+| M4-B beam 8 raw | Generation · test 3,273 | 479 (14.63%) | 0.5851 Morgan | 0.6035 FCD |
+| M4-B beam 8 weighted | Generation · test 3,273 | 504 (15.40%) | 0.5953 Morgan | 0.5737 FCD |
+
+The val-512 search selected **0.25 × length-normalized log probability +
+1 × re-encoded cosine + 0.5 × Morgan consensus** for Beam=8. Dropping the
+chemical prior reduced greedy validation matches from 78 to 63. Flow's
+validation oracle improved from 51 to 65 hits when doubling the candidate
+bank, yet both selectors returned 20 hits. N=16 was a validation-only probe.
+
 ## Why Not Simply Clone LDMol?
 
-Before building `T2S-Text2Smiles`, we audited the official `LDMol` codebase and its GitHub Issues (`#1`, `#2`, `#4`, `#6`). See [docs/LDMOL_AUDIT.md](docs/LDMOL_AUDIT.md) for the full breakdown:
-- **Zero-leakage text encoder**: Replaces LDMol's frozen `molt5-large-caption2smiles` (which is already fine-tuned on ChEBI-20 caption-to-SMILES, raised in LDMol Issue `#6`) with pure scientific-literature **SciBERT**.
-- **Single-T4 convergence without 8×A100 batch=512**: Replaces LDMol's $127 \times 64$ (8,128-dim) sequence latent + 1000-step naive DDPM DiT (reproducibility gap raised in Issue `#2`) with a compact $32 \times 24$ (768-dim) Perceiver-VAE latent + **Rectified Flow (Flow Matching)**.
-- **Transparent public datasets**: Uses strictly reproducible public datasets (**ChEBI-20**, optional **ZINC-250k** / **PubChemSTM**) with InChIKey deduplication and train/test leakage assertions (fixing Issue `#4`).
-- **Clean Colab-native dependencies**: Minimal `requirements.txt` compatible with Colab's preinstalled PyTorch/CUDA (fixing Issue `#1`).
+The [repository audit](docs/LDMOL_AUDIT.md) found a task-fine-tuned
+caption-to-SMILES tower in LDMol. We start with scientific pretraining
+instead, then learn alignment only on the filtered training split.
+This controls a source of prior supervision; it does not prove that
+SciBERT never saw a molecule in a paper or that LDMol saw test labels.
+
+A high similarity score in continuous space need not preserve the next
+SELFIES token. M3's raw best-of-eight increased cosine but lost 13 exact
+matches. M4-A therefore scores actual decoded structures, and M4-B lets
+each decoder step read the description alongside the chemical prior.
+See the [validation perturbation experiment](docs/RESULTS.md) for what
+we measured on our VAE, distinct from the LDMol audit. Adding standardized
+noise of RMS 0.20 → 0.66 cut reconstruction from 233 to 101 of 256.
+Predicted MLP and Flow latents had RMSE 0.678 and 0.834 respectively;
+these are structured errors, not equivalent to Gaussian noise.
 
 ---
 
@@ -29,6 +75,7 @@ T2S-Text2Smiles/
 │   ├── default_t4.yaml       # Full T4-safe FP16 training configuration
 │   └── smoke_cpu.yaml        # Zero-download local CPU smoke-test configuration
 ├── docs/
+│   ├── RESULTS.md            # M0–M4 results, validation locks, ablations and probes
 │   ├── DESIGN.md             # Mathematical & architectural specification
 │   └── LDMOL_AUDIT.md        # Code + GitHub Issues audit of LDMol and our fixes
 ├── scripts/
@@ -40,7 +87,8 @@ T2S-Text2Smiles/
 │   ├── models/
 │   │   ├── chem_vae.py       # Stage 1: Perceiver-Bottleneck Chemical VAE
 │   │   ├── alignment.py      # Stage 2: Chemical <-> SciBERT contrastive alignment
-│   │   └── flow_prior.py     # Stage 3A (MLP baseline) & Stage 3B (Conditional Rectified Flow)
+│   │   ├── flow_prior.py     # Stage 3A (MLP baseline) & Stage 3B (Conditional Rectified Flow)
+│   │   └── hybrid_decoder.py # Stage 4: predicted chemical slots + live SciBERT tokens
 │   └── utils/
 │       ├── chemistry.py      # RDKit canonicalization, SELFIES bridge, FTS/validity helpers
 │       ├── checkpoint.py     # Atomic checkpoint save/load for Colab disconnect recovery
@@ -254,3 +302,53 @@ M1/M2 hashes and cache manifest. Both test denominators share one candidate
 bank. Predictions stay on Colab. The allowlisted pull verifies SHA-256 and
 writes model-specific dashboard views in `m3a` and `m3b`. See
 [the M3 report](docs/M3_RESULTS.md) for metric definitions and limitations.
+
+## M4: re-encoded consensus and dual-memory decoding
+
+Use one dashboard writer and the local M3 test commands above. After a
+runtime reset, follow the M0 sync/bootstrap instructions first (use the
+dashboard SSH lock for foreground transfers). Run these commands in WSL,
+waiting for each tmux log to end with `[tmux] exit=0`. On an intact M3
+workspace skip the first three commands.
+
+```bash
+bash scripts/colab_job.sh m4_data 'python scripts/prepare_data.py'
+bash scripts/colab_job.sh restore m4
+bash scripts/colab_job.sh m4_cache 'export HF_HUB_DISABLE_XET=1 OMP_NUM_THREADS=2; python scripts/cache_latents.py --restore'
+bash scripts/colab_job.sh m4_tests 'CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 pytest -v --basetemp="$WORK_ROOT/.pytest_tmp"'
+bash scripts/colab_job.sh stage4_mbr 'python scripts/eval_onmanifold_rerank.py'
+bash scripts/colab_job.sh stage4_hybrid 'python scripts/train_hybrid_decoder.py --auto-resume'
+bash scripts/colab_job.sh stage4_eval 'python scripts/eval_hybrid.py'
+bash scripts/colab_job.sh pull m4
+```
+
+Restore verifies the M0 manifest, six inference files and three reports
+from `E:\t2s_artifacts`. It uses the locked coordinate statistics rather than
+refitting them or regenerating training augmentations. The exporter checks
+the M3 manifest digest, validation retrieval and FP16 decode round trip.
+No M1–M3 optimizer is run. A fresh runtime has no hybrid resume state;
+`--auto-resume` continues only if the remote `latest.pt` survives.
+
+M4-A replays Heun (40 steps, CFG 3). Choose α on seeds 42000–42007,
+then evaluate the same rule on prefixes of 1, 8 and 16 including eight
+additional seeds. Only eight candidates are generated per test prompt
+(73000–73007). If the old held-out trace is missing, regenerate the
+three M3 columns together and verify their aggregate scores before
+reuse. This is not proof of byte-identical lost predictions.
+
+M4-B uses 32 MLP slots, up to 224 SciBERT tokens and canonical SELFIES
+targets. The ranking tower and MLP stay frozen. The hybrid fine-tunes
+its own upper eight text layers and the decoder. Use FP16, 64 × 2,
+25–30 complete epochs (65-minute soft target), EMA selection on 256
+validation prompts every five epochs by exact then Morgan. Greedy and
+beam share incremental KV decoding. Compare five and eight beams;
+score the **same** eight with and without reranking. Lock α and the
+three weights separately on 512 validation rows in
+`$WORK_ROOT/runs/stage4_eval/{alpha,weights}.json` before each test.
+
+Use `--smoke-test` on each Python entry point for offline CPU checks.
+Completed evaluations refuse to overwrite results. The pull checks the
+EMA digest and nested M4-A report and writes only `hybrid_best.pt`,
+`metrics.json` and `m4a_rerank_metrics.json` to `E:\t2s_artifacts\m4`.
+The dashboard summarizes weighted Beam=8 on eligible test prompts;
+the epoch curve shows quick greedy validation, not test performance.

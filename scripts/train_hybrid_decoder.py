@@ -28,6 +28,10 @@ class Hybrid:
             raise ValueError("Molecular or text limits changed")
         self.mlp = data.model("mlp_baseline").eval().requires_grad_(False)
         self.align = Alignment(data)
+        # The hybrid fine-tunes only the top eight layers with length-bucketed
+        # microbatches. Trade spare T4 memory for one fewer SciBERT forward.
+        if not data.smoke and data.cfg["alignment"]["gradient_checkpointing"]:
+            self.align.text.backbone.gradient_checkpointing_disable()
         self.source = dict(data.provenance)
         if not data.smoke:
             lock = json.loads((data.root / "runs/stage3_eval/lock.json").read_text())["lock"]
@@ -149,11 +153,13 @@ def train(data, resume=None, auto=False):
             raise FileNotFoundError(best)
         start -= extra["elapsed"]
     emit(run=RUN, resume_step=step, trainable=sum(p.numel() for p in params), steps_per_epoch=steps)
-    budget = min(c["budget_seconds"], 3000)
+    budget = c["budget_seconds"]
     epoch = len(history)
     while epoch < planned:
         epoch += 1
         tick = time.monotonic()
+        if data.enabled:
+            torch.cuda.reset_peak_memory_stats()
         seed = cfg["project"]["seed"]+epoch
         vae.set_seed(seed)
         net.train()
@@ -185,19 +191,18 @@ def train(data, resume=None, auto=False):
                 torch._foreach_lerp_(shadow, live, 1-c["ema_decay"])
             if updates % 100 == 0:
                 print(f"epoch={epoch} batch={updates}/{steps} loss={total.item()/updates:.5f}", flush=True)
-            if time.monotonic()-start >= budget-65:
-                planned = epoch
-                break
         if skips == updates:
             raise FloatingPointError("No successful steps")
         duration = time.monotonic()-tick
         elapsed = time.monotonic()-start
         # Estimate remaining full epochs including checkpoint I/O; leave time for a final check.
-        if not data.smoke:
+        if not data.smoke and epoch <= 3:
             avg = (duration+sum(r["seconds"] for r in history))/epoch
-            planned = min(planned, epoch+max(0, int((budget-elapsed-65)/(avg+8))))
+            # A soft budget: finish at least 25 complete epochs, never a partial one.
+            planned = min(planned, max(25, epoch+int((budget-elapsed-65)/(avg+8))))
         row = dict(epoch=epoch, global_step=step, planned_epochs=planned, loss=total.item()/updates,
-                   seconds=duration, samples=seen, amp_skips=skips, lr=optimizer.param_groups[1]["lr"],
+                   seconds=duration, samples=seen, samples_per_sec=seen/duration,
+                   amp_skips=skips, lr=optimizer.param_groups[1]["lr"],
                    lr_text=optimizer.param_groups[0]["lr"],
                    peak_vram_mb=torch.cuda.max_memory_allocated()/2**20 if data.enabled else 0.)
         if epoch % c["eval_every"] == 0 or epoch == planned:

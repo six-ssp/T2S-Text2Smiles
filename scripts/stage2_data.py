@@ -66,8 +66,9 @@ def verified(folder, name):
 
 
 class ChemicalData:
-    def __init__(self, root, cfg, smoke):
+    def __init__(self, root, cfg, smoke, *, export_only=False):
         self.root, self.cfg, self.smoke = root, cfg, smoke
+        self.export_only = export_only
         self.folder = root / "data/chebi20"
         self.device = torch.device("cpu" if smoke else "cuda")
         self.dtype, self.enabled = vae.resolve_amp_dtype(cfg["project"]["precision"], self.device)
@@ -96,14 +97,16 @@ class ChemicalData:
                 raise ValueError("Invalid M1 union manifest")
             self.tok = MoleculeTokenizer.load(vocab)
             train, val = (verified(self.folder, n) for n in [vae.TRAIN, "val.jsonl"])
-            self.sources = {n: vae.digest(self.folder / n) for n in [vae.TRAIN, "val.jsonl", vae.VIEWS]}
+            names = [vae.TRAIN, "val.jsonl"] + ([] if export_only else [vae.VIEWS])
+            self.sources = {n: vae.digest(self.folder / n) for n in names}
             expected = dict(union["split_sha256"], **{vae.VIEWS: cache["sha256"]})
             if any(expected[n] != sha for n, sha in self.sources.items()):
                 raise ValueError("Training inputs differ from M1")
-            for r, v in zip(train, vae.read_rows(self.folder / vae.VIEWS), strict=True):
-                if r["cid"] != v["cid"]:
-                    raise ValueError("CID mismatch")
-                r["views"] = v["views"][:4]
+            if not export_only:
+                for r, v in zip(train, vae.read_rows(self.folder / vae.VIEWS), strict=True):
+                    if r["cid"] != v["cid"]:
+                        raise ValueError("CID mismatch")
+                    r["views"] = v["views"][:4]
         self.keys = {r["inchikey"] for r in train}
         if any(r["inchikey"] in self.keys for r in val):
             raise ValueError("Validation overlap")
@@ -131,6 +134,8 @@ class ChemicalData:
             return encoder(self.tok, self.cfg, self.device, self.path)
 
     def prepare(self):
+        if self.export_only:
+            raise RuntimeError("Restored canonical data is not a training cache")
         path = self.folder / "stage2_chem_latents.pt"
         provenance = dict(stage1_sha256=self.lock["sha256"], sources=self.sources, limit=self.limit)
         if path.exists():

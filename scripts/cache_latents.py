@@ -89,21 +89,35 @@ def export(data):
     metrics = root / "runs" / RUN / "metrics.json"
     report = json.loads(metrics.read_text())
     best = root / "checkpoints" / RUN / "best.pt"
-    bundle = data.prepare()
     if report["config"] != cfg or vae.digest(best) != report["best_sha256"]:
         raise ValueError("Stage 2 checkpoint/config changed")
     model = Alignment(data)
     state = read_pt(best)
-    if state["extra"]["provenance"] != bundle["provenance"]:
+    if data.export_only:
+        # Augmented views were only used for training. Check their recorded digest
+        # against the checkpoint, but never regenerate them or refit statistics.
+        cache = json.loads((root / "runs/stage1_vae_v2/metrics.json").read_text())["data"]["cache"]
+        sources = {**data.sources, vae.VIEWS: cache["sha256"]}
+        provenance = dict(stage1_sha256=data.lock["sha256"], sources=sources, limit=data.limit)
+    else:
+        bundle = data.prepare()
+        provenance = bundle["provenance"]
+    if state["extra"]["provenance"] != provenance:
         raise ValueError("Checkpoint and chemical data mismatch")
     model.load_state_dict(state["model"])
     del state
     folder = root / "latent_cache"
-    stats = dict(bundle["stats"], stage1_sha256=data.lock["sha256"], stage2_sha256=report["best_sha256"])
+    hashes = dict(stage1_sha256=data.lock["sha256"], stage2_sha256=report["best_sha256"])
+    if data.export_only:
+        if vae.digest(folder / "latent_stats.pt") != report["cache"]["stats_sha256"]:
+            raise ValueError("Restored latent statistics changed")
+    else:
+        atomic_save(dict(bundle["stats"], **hashes), folder / "latent_stats.pt")
+    stats = read_pt(folder / "latent_stats.pt")
+    if any(stats[k] != v for k, v in hashes.items()):
+        raise ValueError("Stats provenance mismatch")
     complete = folder / "manifest.json"
     complete.unlink(missing_ok=True)
-    atomic_save(stats, folder / "latent_stats.pt")
-    stats = read_pt(folder / "latent_stats.pt")
     ema = data.model()
     summary, files = {}, {}
     for name in ("train_no_leak", "val_len256", "test_len256"):
@@ -128,13 +142,41 @@ def export(data):
     summary["stats_sha256"] = vae.digest(folder / "latent_stats.pt")
     vae.write_json(complete, dict(shards=files, summary=summary, stage1_sha256=data.lock["sha256"],
                                   stage2_sha256=report["best_sha256"], test_evaluation_only=True))
-    vae.write_json(metrics, dict(report, cache=summary))
+    if data.export_only:
+        lock = json.loads((root / "runs/stage3_eval/lock.json").read_text())["lock"]
+        if vae.digest(complete) != lock["provenance"]["manifest"]:
+            raise ValueError("Regenerated manifest differs from M3")
+        print("Verified M3 manifest", vae.digest(complete))
+    else:
+        vae.write_json(metrics, dict(report, cache=summary))
     print("Cache verified:", summary, flush=True)
+
+
+def restore_metadata(root):
+    """Reconstruct only the metadata consumed by the sealed evaluators."""
+    runs = root / "runs"
+    m2 = json.loads((runs / RUN / "metrics.json").read_text())
+    m3 = json.loads((runs / "stage3_eval/metrics.json").read_text())
+    source = m3["lock"]["provenance"]
+    if (source["stage1_sha256"] != m2["frozen"]["sha256"] or
+            source["stage2_sha256"] != m2["best_sha256"]):
+        raise ValueError("M2/M3 provenance mismatch")
+    outputs = {"stage1_vae_v2/frozen.json": m2["frozen"],
+               "stage3_eval/lock.json": {k: m3[k] for k in
+                                         ("lock", "sweep", "rerank", "diversity", "val_oracle")}}
+    for run in ("stage3a_mlp", "stage3b_flow"):
+        outputs[run + "/metrics.json"] = m3["training"][run]
+    for name, payload in outputs.items():
+        path = runs / name
+        if path.exists() and json.loads(path.read_text()) != payload:
+            raise ValueError(f"Refusing to replace different metadata: {name}")
+        vae.write_json(path, payload)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--restore", action="store_true", help="Use locked M2 statistics, no training views")
     args = parser.parse_args()
     if args.smoke_test:
         torch.set_num_threads(1)
@@ -144,8 +186,10 @@ def main():
             export(data)
     else:
         root = Path(os.environ["WORK_ROOT"])
+        if args.restore:
+            restore_metadata(root)
         cfg = json.loads((root / "runs" / RUN / "metrics.json").read_text())["config"]
-        export(ChemicalData(root, cfg, False))
+        export(ChemicalData(root, cfg, False, export_only=args.restore))
 
 
 if __name__ == "__main__":

@@ -195,8 +195,8 @@ done;
 log=${log:-$newest};
 echo __ACTIVE__; echo "$log";
 echo __ROWS__; if [ -n "$log" ]; then grep -E '^\{|^Phase [AB]:' "$log" || true; fi;
-echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
-echo __CHECKPOINTS__; ls -lh "$root"/checkpoints/*/* 2>/dev/null || true
+echo; echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
+echo; echo __CHECKPOINTS__; ls -lh "$root"/checkpoints/*/* 2>/dev/null || true
 """.splitlines())
 
 
@@ -230,12 +230,12 @@ def fetch_remote(snapshot=False):
            "colab", REMOTE]
     if snapshot:
         cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
-                    "timeout", "-k", "0.3", "4.5"]
+                    "timeout", "-k", "1", "15"]
     proc = subprocess.run(cmd, capture_output=True, timeout=20, encoding="utf-8", errors="replace")
     if snapshot and proc.returncode == 73:
         return None  # A foreground sync/transfer holds the single SSH slot.
     if snapshot and proc.returncode == 124:
-        raise RuntimeError("SSH snapshot timed out after 4.5s")
+        raise RuntimeError("SSH snapshot timed out after 15s")
     if proc.returncode:
         error = (proc.stderr or proc.stdout).replace("\0", "").strip()
         # Colab's proxy emits the useful reason before SSH's generic kex error.
