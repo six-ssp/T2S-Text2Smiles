@@ -135,7 +135,8 @@ def _features(item):
 
 class Neighbors:
     """Train-only read-only pool; O(pool_size) temporary scores per CPU worker."""
-    def __init__(self, features):
+    def __init__(self, features, *, exhaustive=False):
+        self.exhaustive = exhaustive
         # Stable sorting of the similarity vector then breaks ties by key, row.
         ordered = sorted(features, key=lambda x: x[1])
         smi, keys, fps, graphs, forms, charges, counts = zip(*ordered)
@@ -155,10 +156,13 @@ class Neighbors:
         distance = np.abs(self.heavy - vector).sum(1)
         distance += sum(n for z, n in elements.items() if z > 1 and z not in self.z)
         near = (distance >= 1) & (distance <= 2) & (self.charges == Chem.GetFormalCharge(mol))
+        composition = (("isomer", order[same[order]]), ("adjacent", order[near[order]]))
+        if self.exhaustive:
+            # M7 uses nearest *eligible* real neighbors even if the first 64 fail.
+            return (*composition, ("morgan", order))
         backfill = np.flatnonzero(self.bins == mol.GetNumHeavyAtoms() // 5).tolist()
         rng.shuffle(backfill)
-        return (("isomer", order[same[order]]), ("adjacent", order[near[order]]),
-                ("morgan", order[:64]), ("heavy_bin", backfill))
+        return (*composition, ("morgan", order[:64]), ("heavy_bin", backfill))
 
 
 def variants(mol, rng, stats, cue):
@@ -196,9 +200,13 @@ def variants(mol, rng, stats, cue):
         yield family, smiles, spec
 
 
-def assemble(item, pool, denied, all_paired):
+def assemble(item, pool, denied, all_paired, encoder=None, beam_source="fold_d", beam_limit=3):
+    """Defaults reproduce M6. M7 can spend one extra slot on an admissible beam."""
+    if beam_limit not in (3, 4):
+        raise ValueError("Reserve two edit slots and at least one real neighbor")
+    encode = encoder or tokens
     row, prompt, beams = item
-    source = "fold_d" if beams is not None else row["source"]
+    source = beam_source if beams is not None else row["source"]
     gold, own, mol = identity(row["smiles"], row["inchikey"])
     if own in denied or not 0 < len(prompt) <= 222:
         raise ValueError("Invalid or blocked anchor")
@@ -221,7 +229,7 @@ def assemble(item, pool, denied, all_paired):
             if stereo_only and not cue:
                 stats[family + ":uncued"] += 1
                 return False
-            ascii_ids, symbol_ids, unsupported = tokens(canonical)
+            ascii_ids, symbol_ids, unsupported = encode(canonical)
         except INVALID:
             stats[family + ":invalid"] += 1
             return False
@@ -240,7 +248,7 @@ def assemble(item, pool, denied, all_paired):
     if beams is not None:
         for smi in beams:
             add(smi, "beam")
-            if len(chosen) == 4:
+            if len(chosen) == 1 + beam_limit:
                 break
     accepted = set()
     for family, smi, spec in variants(mol, rng, stats, cue):
@@ -262,7 +270,8 @@ def assemble(item, pool, denied, all_paired):
             add(pool.smiles[j], family, pool.keys[j])
             if len(chosen) == 8:
                 break
-    if len(chosen) != 8 or len(chosen) - real_start < 2:
+    minimum_real = 7 - beam_limit - 2 if beams is not None else 4
+    if len(chosen) != 8 or len(chosen) - real_start < minimum_real:
         stats["neighbor_shortage"] += 1
         return None, stats
     chars, symbols, families = map(list, zip(*chosen.values()))

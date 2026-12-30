@@ -44,7 +44,7 @@ def _signals(data, bank, text):
     return bank
 
 
-def validation_bank(h, report, ds, n, folder, width=10):
+def validation_bank(h, report, ds, n, folder, width=10, *, drop=False):
     if width not in (10, 16):
         raise ValueError("Only B10 and B16 are independent validation searches")
     # Keep the original B10 paths, including the cursor, for interrupted runs.
@@ -55,8 +55,10 @@ def validation_bank(h, report, ds, n, folder, width=10):
     identity = dict(source=h.source, best_sha256=report["best_sha256"], count=n,
                     ids_sha256=digest_json(ds["cids"][:n]), split="val_len256",
                     width=width, alpha=h.c["length_penalty"])
+    if drop:
+        identity["prior_dropped"] = True
     if not seal.exists():
-        bank = generate_bank(h, h.net, ds, n, beam=width, progress=progress, identity=identity)
+        bank = generate_bank(h, h.net, ds, n, beam=width, progress=progress, identity=identity, drop=drop)
         _signals(h.data, bank, ds["text"][:n].to(h.data.device))
         # No references, gold ranks or supervised groups in either sealed bank.
         bank.update(identity=identity, cids=ds["cids"][:n])

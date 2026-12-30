@@ -1,0 +1,20 @@
+# M7-2: final epoch of both arms, never a validation-selected checkpoint.
+verifier:
+  seed: 42
+  text_model_name: microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext
+  symbolic_schema: v2_comp_stereo
+  freeze_layers: 4
+  dropout: 0.1
+  precision: bf16
+  epochs: 3
+  batch_size: 8    # groups (64 pairs) per microbatch
+  grad_accum: 2
+  grad_clip: 1.0
+  weight_decay: 0.01
+  warmup_fraction: 0.05
+  lr_backbone: 2.0e-5
+  min_lr_backbone: 2.0e-6
+  lr_added: 2.0e-4
+  min_lr_added: 2.0e-5
+  margin: 0.50
+  pair_weight: 0.20

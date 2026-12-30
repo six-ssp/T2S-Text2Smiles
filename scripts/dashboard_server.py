@@ -208,6 +208,21 @@ def m61_validation(run, report):
                    complete=bool(report.get("complete")))
 
 
+def verifier_curves(run, report, arms):
+    """Compare corresponding epochs of the controls; never connect separate jobs."""
+    points = {}
+    for arm in arms:
+        history = section(report, "training", arm).get("history")
+        for row in history if isinstance(history, list) else []:
+            if isinstance(row, dict) and isinstance(row.get("epoch"), int):
+                point = points.setdefault(row["epoch"], {"epoch": row["epoch"]})
+                for metric in ("loss", "peak_vram_mb", "pairs_per_second"):
+                    point[f"{arm.removesuffix('_v2')}_{metric}"] = number(row.get(metric))
+    run["verifier"] = True
+    run["history"] = [points[k] for k in sorted(points)]
+    run["latest"] = run["history"][-1] if points else {}
+
+
 def m62_comparison(run, report, external):
     """The headline must follow the validation lock, even if an ablation wins on test."""
     arms = ("greedy", "raw", "control", "smiles_only", "neuro_symbolic", "oracle")
@@ -218,17 +233,7 @@ def m62_comparison(run, report, external):
     run["production"] = {key: selected.get(key) for key in ("arm", "width", "b", "d")}
     run["banks"] = {width: {arm: scores(report, "val_512", width, arm) for arm in arms}
                     for width in ("beam10", "beam16")}
-    # Two independent training jobs; compare like epochs rather than connecting runs.
-    points = {}
-    for arm in ("smiles_only", "neuro_symbolic"):
-        history = section(report, "training", arm).get("history")
-        for row in history if isinstance(history, list) else []:
-            if isinstance(row, dict) and isinstance(row.get("epoch"), int):
-                point = points.setdefault(row["epoch"], {"epoch": row["epoch"]})
-                for metric in ("loss", "peak_vram_mb", "pairs_per_second"):
-                    point[f"{arm}_{metric}"] = number(row.get(metric))
-    run["history"] = [points[k] for k in sorted(points)]
-    run["latest"] = run["history"][-1] if points else {}
+    verifier_curves(run, report, ("smiles_only", "neuro_symbolic"))
 
     def valid(rows, count):
         return all(row.get("count") == count and "exact_match" in row for row in rows.values())
@@ -336,6 +341,76 @@ def m7_artifacts(folder, read, errors):
     return runs
 
 
+M72_ARMS = ("smiles_only_v2", "neuro_symbolic_v2")
+
+
+def m72_artifacts(folder, report, read, errors):
+    """Show the two locked predictions, not the best-looking test ablation."""
+    if not report.get("complete"):
+        return None
+    digest = hashlib.sha256()
+    lock = read(folder / "weights.json", digest)
+    production = section(report, "production")
+    single, ensemble = (section(production, key) for key in ("single", "ensemble"))
+    if (not lock or report.get("weights_sha256") != digest.hexdigest()
+            or section(lock, "production") != production or single.get("width") not in (10, 16)
+            or any(rule.get("arm") not in ("control", *M72_ARMS) for rule in (single, ensemble))):
+        errors.append("m7_2/metrics.json: weights or production mismatch")
+        return None
+
+    def panel(data, count):
+        result = {}
+        for key in ("production_single", "ensemble"):
+            row = section(data, key)
+            score = scores(row)
+            hits = score.get("exact_count")
+            if (score.get("count") != count or hits is None or not hits.is_integer()
+                    or not 0 <= hits <= count
+                    or not math.isclose(score.get("exact_match", -1.), hits/count, abs_tol=1e-6)):
+                return None
+            result[key] = dict(score, **{k: number(row.get(k)) for k in
+                                         ("inchi_exact_count", "sparse_morgan", "fcd")})
+        return result
+
+    chebi = {split: panel(section(report, split), n) for split, n in
+             (("test_len256", 3273), ("test_rdkit", 3300))}
+    if not all(chebi.values()):
+        errors.append("m7_2/metrics.json: missing locked scores or wrong ChEBI population")
+        return None
+    hits = {key: number(section(report, "probe_hits").get(key)) for key in chebi["test_len256"]}
+    if any(v is None or not v.is_integer() or not 0 <= v <= 8 for v in hits.values()):
+        errors.append("m7_2/metrics.json: invalid probe counts")
+        return None
+    rules = {label: {k: rule.get(k) for k in ("arm", "width", "b", "d")}
+             for label, rule in (("single", single), ("ensemble", ensemble))}
+    run = dict(summarize({}, []), summary=chebi["test_len256"]["production_single"],
+               scope="test_len256", production=rules, weights_sha256=digest.hexdigest(),
+               chebi=chebi, probe_hits=hits, pcdes={}, complete=False)
+    verifier_curves(run, report, M72_ARMS)
+
+    digest = hashlib.sha256()
+    external = read(folder / "pcdes_zeroshot.json", digest)
+    if not external or not external.get("complete"):
+        return run
+    if (external.get("weights_sha256") != run["weights_sha256"] or external.get("retuned")
+            or report.get("pcdes_sha256", digest.hexdigest()) != digest.hexdigest()):
+        errors.append("m7_2/pcdes_zeroshot.json: weights or external report mismatch")
+        return run
+    pcdes = {}
+    for split, count in (("paired_disjoint", 583), ("all_disjoint", 570)):
+        generation = panel(section(external, split, "generation"), count)
+        retrieval = scores(external, split, "retrieval")
+        oracle = {key: scores(external, split, "oracle", key) for key in ("single", "ensemble")}
+        if (not generation or retrieval.get("count") != count
+                or not all(0 <= retrieval.get(f"{d}_r@{k}", -1) <= 1 for d in ("t2m", "m2t") for k in (1, 5, 10))
+                or any(row.get("count") != count or "exact_count" not in row for row in oracle.values())):
+            errors.append("m7_2/pcdes_zeroshot.json: missing scores or wrong PCDes population")
+            return run
+        pcdes[split] = dict(count=count, generation=generation, retrieval=retrieval, oracle=oracle)
+    run.update(pcdes=pcdes, complete=True)
+    return run
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -364,6 +439,11 @@ def load_artifacts(root):
         digest = hashlib.sha256() if name == "m5_hybrid" else None
         report = read(path, digest)
         if report is None:
+            continue
+        if name == "m7_2":
+            result = m72_artifacts(path.parent, report, read, errors)
+            if result:
+                runs[name] = result
             continue
         training = section(report, "hybrid") if name == "m6_1" else report
         rows = training.get("history", training.get("epoch_history", []))
@@ -411,7 +491,7 @@ def load_artifacts(root):
         for key, value in metrics({"latent": diag.get("latent")}).items():
             runs["m1"]["summary"].setdefault(key, value)
     runs.update(m7_artifacts(root / "m7_1", read, errors))
-    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=1)
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2)
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
@@ -423,7 +503,7 @@ PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
 def parse_log(lines, phase=None):
     """Keep phase-local epoch numbering; separate partial batches from history."""
     history, final, extra = [], {}, {}
-    progress = planned = None
+    progress = planned = held_out = None
     for line in lines.splitlines() if isinstance(lines, str) else lines:
         line = line.strip()
         if line.startswith("{"):
@@ -433,7 +513,11 @@ def parse_log(lines, phase=None):
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
                 continue
-            if row.get("arm") in ("smiles_only", "neuro_symbolic"):
+            if row.get("held_out") in ("A", "B") and row.get("held_out") != held_out:
+                held_out = row["held_out"]
+                for field in ("beam", "decoded", "count"):
+                    extra.pop(field, None)
+            if row.get("arm") in ("smiles_only", "neuro_symbolic", *M72_ARMS):
                 row.setdefault("phase", row["arm"])
             if row.get("phase") and row["phase"] != phase:
                 phase, planned, progress = row["phase"], None, None
@@ -511,6 +595,8 @@ def parse_log(lines, phase=None):
             progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
                             phase=phase)
     run = dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
+    if held_out:
+        run["held_out"] = held_out
     run["summary"].update(extra)
     return run
 
@@ -676,7 +762,7 @@ def merge_snapshot(base, snap):
                       **metrics(report.get("summary", {}))}
     if "samples" not in report and "failures" not in report:
         run["samples"] = old.get("samples", [])
-    for key in ("phase", "planned_epochs", "best_epoch", "scope"):
+    for key in ("phase", "planned_epochs", "best_epoch", "scope", "held_out"):
         run[key] = report.get(key, run.get(key) or old.get(key))
     run["phase"] = tail["phase"]
     run["planned_epochs"] = tail["planned_epochs"] or run["planned_epochs"]

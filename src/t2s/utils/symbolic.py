@@ -1,7 +1,8 @@
-"""M6 candidate-only RDKit readout and case-sensitive chemical vocabulary.
+"""Candidate-only RDKit readouts and case-sensitive chemical vocabulary.
 
 No description, reference, split, beam position or generator score is an input.
-The human-readable v1 string and the compact tokens use the same field order.
+The human-readable string and typed tokens use the same field order. M7's
+v2_comp_stereo skips tag extraction entirely; M6's v1 remains the default.
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from .chemistry import canonicalize_smiles
 STEREO_FIELDS = ("tetra", "R", "S", "U", "E", "Z", "EU", "sites", "bonds")
 FIELDS = ("formula", "heavy", "elements", "chain", "rings", "aromR", "aromA",
           "charge", "fragments", *STEREO_FIELDS, "tags")
+V2 = "v2_comp_stereo"
+V2_FIELDS = FIELDS[:-1]
 _SMARTS = {
     "acid": "[CX3](=[OX1])[OX2H1]",
     "carboxylate": "[CX3](=[OX1])[O-]",
@@ -91,7 +94,7 @@ def _extract(canonical: str, schema_hash: str) -> dict:
     rings = Chem.GetSymmSSSR(mol)
     aromatic = sum(all(mol.GetBondBetweenAtoms(r[i - 1], r[i]).GetIsAromatic()
                        for i in range(len(r))) for r in rings)
-    return {
+    row = {
         "formula": rdMolDescriptors.CalcMolFormula(mol, separateIsotopes=True),
         "heavy": sum(a.GetAtomicNum() > 1 for a in mol.GetAtoms()),
         "elements": {_ELEMENTS[z]: counts[z] for z in sorted(counts)},
@@ -103,12 +106,14 @@ def _extract(canonical: str, schema_hash: str) -> dict:
         "tetra": len(sites), "R": tetra["R"], "S": tetra["S"], "U": tetra["?"],
         "E": double["E"], "Z": double["Z"], "EU": double["?"],
         "sites": sites, "bonds": sorted(bonds),
-        "tags": "".join("1" if mol.HasSubstructMatch(q) else "0" for q in _QUERIES),
-        "unsupported_stereo": sorted(unsupported),  # audit only, never serialized
     }
+    if schema_hash == SCHEMA_HASH:
+        row["tags"] = "".join("1" if mol.HasSubstructMatch(q) else "0" for q in _QUERIES)
+    row["unsupported_stereo"] = sorted(unsupported)  # audit only, never serialized
+    return row
 
 
-def s(smiles: str) -> dict:
+def s(smiles: str, symbolic_schema: str = "v1") -> dict:
     """Return a fresh readout for a valid candidate; never invent a missing value."""
     if not isinstance(smiles, str) or not smiles.isascii() or not smiles.isprintable():
         raise ValueError("Expected an ASCII SMILES candidate")
@@ -116,17 +121,30 @@ def s(smiles: str) -> dict:
         canonical = canonicalize_smiles(smiles)
         if not canonical:
             raise ValueError("Invalid or empty SMILES candidate")
-        row = _extract(canonical, SCHEMA_HASH)
+        if symbolic_schema not in ("v1", V2):
+            raise ValueError(f"Unknown symbolic schema: {symbolic_schema}")
+        row = _extract(canonical, SCHEMA_HASH if symbolic_schema == "v1" else V2_SCHEMA_HASH)
     except (RuntimeError, OverflowError) as exc:
         raise ValueError("Candidate descriptor failed") from exc
     # A caller's mutations must not affect cached values or later prompts.
     return {k: v.copy() if isinstance(v, (dict, list)) else v for k, v in row.items()}
 
 
-def serialize(row: dict) -> str:
-    """Compact v1 text for human inspection, not a WordPiece input."""
-    parts = ["v1"]
-    for key in FIELDS:
+def _layout(row, symbolic_schema):
+    if symbolic_schema is None:
+        symbolic_schema = "v1" if "tags" in row else V2
+    if symbolic_schema == V2:
+        return V2, V2_FIELDS
+    if symbolic_schema != "v1" or "tags" not in row:
+        raise ValueError(f"Unknown or incompatible symbolic schema: {symbolic_schema}")
+    return "v1", FIELDS
+
+
+def serialize(row: dict, symbolic_schema: str | None = None) -> str:
+    """Compact text for human inspection, not a WordPiece input."""
+    version, fields = _layout(row, symbolic_schema)
+    parts = [version]
+    for key in fields:
         value = row[key]
         if key in ("elements", "sites", "bonds"):
             items = value.items() if key == "elements" else value
@@ -153,6 +171,21 @@ SCHEMA_HASH = hashlib.sha256(json.dumps(
     ["v1", rdBase.rdkitVersion, list(_SMARTS.items()), TOKEN_NAMES],
     separators=(",", ":")
 ).encode()).hexdigest()
+# Keep all shared token IDs fixed. The old field slot is unused; the 22
+# tag-state rows are not allocated at all in either M7 verifier arm.
+V2_TOKEN_NAMES = (TOKEN_NAMES[0], V2, *TOKEN_NAMES[2:_FIELD_ID["tags"]],
+                  "[unused]", *TOKEN_NAMES[_FIELD_ID["tags"] + 1:_TAG_START])
+V2_SCHEMA_HASH = hashlib.sha256(json.dumps(
+    [V2, rdBase.rdkitVersion, V2_FIELDS, V2_TOKEN_NAMES], separators=(",", ":")
+).encode()).hexdigest()
+
+
+def token_names(symbolic_schema: str = "v1"):
+    if symbolic_schema == "v1":
+        return TOKEN_NAMES
+    if symbolic_schema == V2:
+        return V2_TOKEN_NAMES
+    raise ValueError(f"Unknown symbolic schema: {symbolic_schema}")
 
 
 def encode_smiles_ascii(smiles: str) -> list[int]:
@@ -171,13 +204,15 @@ def _integer(n: int) -> list[int]:
     return [*encode_smiles_ascii(f"{n:+d}"), _END_ID]
 
 
-def encode_symbolic_tokens(row: dict, mask: Iterable[str] = ()) -> list[int]:
+def encode_symbolic_tokens(row: dict, mask: Iterable[str] = (), *,
+                           symbolic_schema: str | None = None) -> list[int]:
     """Encode typed fields. Diagnostic masks replace complete spans in place."""
+    _, fields = _layout(row, symbolic_schema)
     hidden = set(mask)
-    if hidden.difference(FIELDS):
-        raise ValueError(f"Unknown symbolic mask: {hidden.difference(FIELDS)}")
+    if hidden.difference(fields):
+        raise ValueError(f"Unknown symbolic mask: {hidden.difference(fields)}")
     ids = [_VERSION_ID]
-    for key in FIELDS:
+    for key in fields:
         start = len(ids)
         ids.append(_FIELD_ID[key])
         value = row[key]

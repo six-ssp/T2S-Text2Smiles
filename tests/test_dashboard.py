@@ -210,6 +210,84 @@ def test_m7_partial_and_consolidated_validation_only(tmp_path):
     assert "m7_1" not in dash.load_artifacts(tmp_path)["runs"]
 
 
+def test_m72_folds_and_verifier_live_progress():
+    folds = dash.parse_log([
+        '{"run":"stage7_oof_A","phase":"deep","held_out":"A","planned_epochs":15}',
+        '{"run":"stage7_oof_A","epoch":15,"loss":0.1}',
+        '{"beam":10,"decoded":3072,"count":3072}',
+        '{"run":"stage7_oof_B","phase":"deep","held_out":"B","planned_epochs":15}',
+        '{"epoch":1,"batch":10,"steps":120,"loss":0.2}'])
+    assert folds["held_out"] == "B" and "decoded" not in folds["summary"]
+    assert folds["progress"]["total_batches"] == 120 and folds["planned_epochs"] == 15
+    log = dash.parse_log([
+        '{"run":"stage7_verifier_v2","arm":"smiles_only_v2","epoch":3,"loss":0.7}',
+        '{"run":"stage7_verifier_v2","arm":"neuro_symbolic_v2","epoch":1,"loss":0.6}',
+        '{"run":"stage7_verifier_v2","arm":"neuro_symbolic_v2","epoch":1,"loss":0.5}',
+        '{"arm":"neuro_symbolic_v2","epoch":2,"batch":13,"steps":768}'])
+    assert [(r["phase"], r["loss"]) for r in log["history"]] == [
+        ("smiles_only_v2", .7), ("neuro_symbolic_v2", .5)]
+    assert log["progress"]["phase"] == "neuro_symbolic_v2"
+    assert log["progress"]["total_batches"] == 768
+
+
+def test_m72_only_locked_predictions_and_verified_external_populations(tmp_path):
+    folder = tmp_path / "m7_2"
+    folder.mkdir()
+    weights, metrics, external = (folder / name for name in
+                                  ("weights.json", "metrics.json", "pcdes_zeroshot.json"))
+    production = dict(single=dict(arm="control", width=16, b=.1, d=0.),
+                      ensemble=dict(arm="smiles_only_v2", b=.1, d=.05))
+    weights.write_text(json.dumps(dict(production=production)))
+    sha = hashlib.sha256(weights.read_bytes()).hexdigest()
+
+    def rows(n):
+        return {key: dict(count=n, exact_count=i, exact_match=i/n,
+                          inchi_exact_count=i+2, sparse_morgan=.3, fcd=1.25)
+                for i, key in enumerate(("production_single", "ensemble", "neuro_symbolic_v2"))}
+
+    def panel(n):
+        recall = {f"{d}_r@{k}": k/20 for d in ("t2m", "m2t") for k in (1, 5, 10)}
+        upper = dict(count=n, exact_count=10)
+        return dict(generation=rows(n), retrieval=dict(count=n, **recall),
+                    oracle=dict(single=upper, ensemble=upper))
+
+    training = {arm: dict(history=[dict(epoch=1, loss=i)]) for i, arm in enumerate(dash.M72_ARMS)}
+    report = dict(weights_sha256=sha, complete=True, production=production, training=training,
+                  probe_hits=dict(production_single=0, ensemble=4),
+                  test_len256=rows(3273), test_rdkit=rows(3300))
+    metrics.write_text(json.dumps(report))
+    data = dash.load_artifacts(tmp_path)
+    run = data["runs"]["m7_2"]
+    assert data["m7_version"] == 2 and not data["errors"]
+    assert not run["complete"] and not run["pcdes"]
+    assert run["summary"]["exact_count"] == 0 and run["scope"] == "test_len256"
+    assert run["latest"]["smiles_only_loss"] == 0 and run["latest"]["neuro_symbolic_loss"] == 1
+    assert run["chebi"]["test_rdkit"]["ensemble"]["inchi_exact_count"] == 3
+    assert run["probe_hits"]["ensemble"] == 4 and run["production"]["single"]["width"] == 16
+    pcdes = dict(weights_sha256=sha, complete=True, retuned=False,
+                 paired_disjoint=panel(583), all_disjoint=panel(570))
+    external.write_text(json.dumps(pcdes))
+    report["pcdes_sha256"] = hashlib.sha256(external.read_bytes()).hexdigest()
+    metrics.write_text(json.dumps(report))
+    run = dash.load_artifacts(tmp_path)["runs"]["m7_2"]
+    assert run["complete"] and run["pcdes"]["paired_disjoint"]["retrieval"]["m2t_r@10"] == .5
+    assert run["pcdes"]["all_disjoint"]["generation"]["ensemble"]["sparse_morgan"] == .3
+    assert run["pcdes"]["all_disjoint"]["oracle"]["ensemble"]["exact_count"] == 10
+    external.write_text(json.dumps(dict(pcdes, all_disjoint=panel(583))))
+    stale = dash.load_artifacts(tmp_path)
+    assert "mismatch" in stale["errors"][0] and not stale["runs"]["m7_2"]["pcdes"]
+    del report["pcdes_sha256"]
+    metrics.write_text(json.dumps(report))
+    assert "population" in dash.load_artifacts(tmp_path)["errors"][0]
+    external.write_text(json.dumps(dict(pcdes, weights_sha256="old")))
+    assert "mismatch" in dash.load_artifacts(tmp_path)["errors"][0]
+    metrics.write_text(json.dumps(dict(report, test_rdkit=rows(3273))))
+    assert "m7_2" not in dash.load_artifacts(tmp_path)["runs"]
+    metrics.write_text(json.dumps(report))
+    weights.write_text("{}")
+    assert "m7_2" not in dash.load_artifacts(tmp_path)["runs"]
+
+
 def test_m4_live_and_final(tmp_path):
     point = dict(epoch=5, val_exact_256=.2, val_valid_256=.99, val_morgan_256=.4, val_maccs_256=.5)
     live = dash.parse_log(json.dumps(point))
@@ -587,6 +665,8 @@ def test_offline_http(tmp_path, monkeypatch):
                           "RDKit 神经符号", "ChEBI-20 · 锁定测试", "PCDes · 零样本迁移", "A800 已连接",
                           "M7-1 · A800 扩展训练", "分子去重与防泄漏", "Hybrid v4 · 保留面板 R",
                           "先验消融与候选重排", "可评分上限", "ChEBI 测试集与 PCDes 继续封存",
+                          "M7-2 · 单模型与双骨干集成", "PCDes · BiomedBERT 双向检索", "手写探针",
+                          "选择 M7-2 ChEBI-20 评估范围", "稀疏 Morgan", "RDKit 神经符号 v2",
                           "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html

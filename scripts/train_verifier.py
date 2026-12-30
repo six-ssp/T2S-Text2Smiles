@@ -173,23 +173,28 @@ def _resume(path, model, opt, schedule, scaler, c, source, per_epoch, smoke):
 
 
 def train(root, arm, resume=None, auto=False, smoke=False):
+    return train_fixed(root, RUN, config(arm, smoke), groups, resume, auto, smoke)
+
+
+def train_fixed(root, run, c, group_loader, resume=None, auto=False, smoke=False):
+    """Matched M6/M7 protocol: immutable train inputs, no held-out model selection."""
     start = time.monotonic()
     device = torch.device("cpu" if smoke else "cuda")
-    c = config(arm, smoke)
+    arm = c["arm"]
     vae.set_seed(c["seed"])
     dtype, scale = vae.resolve_amp_dtype(c["precision"], device)
     tf32 = enable_tf32(device)
-    save_dir = root / "checkpoints" / RUN / arm
+    save_dir = root / "checkpoints" / run / arm
     latest, best = save_dir / "latest.pt", save_dir / "best.pt"
-    report = root / "runs" / RUN / arm / "metrics.json"
+    report = root / "runs" / run / arm / "metrics.json"
     if auto and latest.exists():
         resume = latest
     if not resume and any(path.exists() for path in (latest, best, report)):
         raise FileExistsError("Existing verifier run; use --auto-resume")
-    rows, source = groups(root, smoke)
-    tok = TinyTokenizer() if smoke else load_tokenizer()
+    rows, source = group_loader(root, smoke)
+    tok = TinyTokenizer() if smoke else load_tokenizer(c["text_model_name"])
     model = build_verifier(c, tok)
-    source.update(token_sha256=token_hash(), initial_sha256=_model_hash(model),
+    source.update(token_sha256=token_hash(c.get("symbolic_schema", "v1")), initial_sha256=_model_hash(model),
                   dtype=str(dtype), scaler=scale, tf32=tf32)
     if report.exists():
         result = json.loads(report.read_bytes())
@@ -216,7 +221,7 @@ def train(root, arm, resume=None, auto=False, smoke=False):
     else:
         p = dict(source=source, epoch=0, global_step=0, history=[], cursor=0, partial=None,
                  amp_retries=0, peak_vram_mb=0., micro_batch=2 if scale else c["batch_size"])
-    emit(arm=arm, resume_step=p["global_step"], steps_per_epoch=per_epoch, source=source)
+    emit(run=run, arm=arm, resume_step=p["global_step"], steps_per_epoch=per_epoch, source=source)
 
     def save():
         if not smoke and shutil.disk_usage(root).free < 4 * 2**30:
@@ -263,7 +268,7 @@ def train(root, arm, resume=None, auto=False, smoke=False):
             if i == 109:
                 partial["pilot_pairs_per_second"] = 100*per_update*8/(partial["seconds"]-partial["warmup_seconds"])
             if (i+1) % 100 == 0:
-                emit(arm=arm, epoch=epoch, batch=i+1, steps=per_epoch, global_step=p["global_step"],
+                emit(run=run, arm=arm, epoch=epoch, batch=i+1, steps=per_epoch, global_step=p["global_step"],
                      loss=loss, peak_vram_mb=p["peak_vram_mb"], seconds=partial["seconds"])
             if (i+1) % INTERVAL == 0 and i+1 < per_epoch:
                 save()
@@ -276,17 +281,17 @@ def train(root, arm, resume=None, auto=False, smoke=False):
                        peak_vram_mb=p["peak_vram_mb"], pairs_per_second=8*len(rows)/partial["seconds"])
         p["history"].append(partial)
         p.update(epoch=epoch, partial=None, cursor=0)
-        emit(arm=arm, **partial)
+        emit(run=run, arm=arm, **partial)
         save()
 
     # "best" is the fixed last epoch; no validation or selection step exists.
     bert = None if smoke else json.loads(model.backbone.config.to_json_string(use_diff=False))
     vae.save_checkpoint(best, model, epoch=p["epoch"], global_step=p["global_step"], config=c,
-                        extra=dict(source=source, token_sha256=token_hash(), bert=bert))
+                        extra=dict(source=source, token_sha256=source["token_sha256"], bert=bert))
     result = dict(p, config=c, training_complete=True, best_epoch=p["epoch"],
                   best_sha256=vae.digest(best), elapsed=time.monotonic()-start)
     vae.write_json(report, result)
-    emit(arm=arm, elapsed=result["elapsed"], peak_vram_mb=p["peak_vram_mb"],
+    emit(run=run, arm=arm, elapsed=result["elapsed"], peak_vram_mb=p["peak_vram_mb"],
          completed_steps=p["global_step"], best_sha256=result["best_sha256"])
     return result
 

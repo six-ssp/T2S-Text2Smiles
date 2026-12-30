@@ -55,7 +55,7 @@ def controls(bank, sha, refs, score):
 
 
 @torch.no_grad()
-def preview(h, report, folder):
+def preview(h, report, folder, *, drop=False):
     data = h.data
     ds = h.prepare("val_len256")
     n = min(512, len(ds["tokens"]))
@@ -63,8 +63,8 @@ def preview(h, report, folder):
         raise ValueError("Expected validation prefix of 512 and alpha=.6")
     inputs = {key: ds[key][:n] for key in ("tokens", "prior", "text", "cids")}
     # No labels, IDs of held-out data, targets or posteriors passed to search.
-    ten, sha10 = validation_bank(h, report, inputs, n, folder, width=10)
-    sixteen, sha16 = validation_bank(h, report, inputs, n, folder, width=16)
+    ten, sha10 = validation_bank(h, report, inputs, n, folder, width=10, drop=drop)
+    sixteen, sha16 = validation_bank(h, report, inputs, n, folder, width=16, drop=drop)
     refs = ds["refs"][:n]
     cache = {}
 
@@ -83,22 +83,27 @@ def preview(h, report, folder):
     banks = dict(prefix8=controls(prefix8(ten), sha10, refs, score),
                  beam10=controls(ten, sha10, refs, score),
                  beam16=controls(sixteen, sha16, refs, score))
+    baseline = greedy(drop)
     return dict(count=n, split="val_len256", banks=banks, length_penalty=.6,
-                greedy=greedy(False), prior_dropped=greedy(True),
+                greedy=baseline, prior_dropped=baseline if drop else greedy(True),
+                beam_prior_dropped=drop,
                 weights=dict(lm=.25, align=1., mbr=.10),
                 selection="max(exact_match + morgan_fts, exact_match, -b)",
                 novelty_reference="ChEBI train_no_leak; novelty_union includes the M7 paired external corpus",
                 sparse_morgan_denominator="valid pairs (oracle: all prompts, empty scores zero)")
 
 
-def evaluate(data):
+def evaluate(data, *, drop=False):
     start = time.monotonic()
-    folder = data.root / "runs" / REPORT
+    run = "stage7_m7_2_dropped" if drop else REPORT
+    folder = data.root / "runs" / run
     if not data.smoke:
         headroom(data.root, 1, verbose=True)
     folder.mkdir(parents=True, exist_ok=True)
     h, report = load_best(data)
-    val = preview(h, report, folder)
+    if drop and not data.smoke and report["best_sha256"] != "398c41bf74b236ef07cbec4d99cc95480abd042ab360cb5ea4f5d5224c81a405":
+        raise ValueError("Not the archived M7-1 EMA")
+    val = preview(h, report, folder, drop=drop)
     result = dict(validation_only=True, complete=True, source=h.source, best_sha256=report["best_sha256"],
                   best_epoch=report["best_epoch"], val_512=val,
                   evaluation_seconds=time.monotonic()-start, **memory(data))
@@ -108,20 +113,21 @@ def evaluate(data):
     for key, bank in val["banks"].items():
         exact[key] = {k: bank[k]["exact_count"] for k in ("raw", "weighted", "best_three_signal",
                                                          "oracle", "scorable_oracle")}
-    emit(run=REPORT, val_512=exact, metrics_sha256=vae.digest(path))
+    emit(run=run, val_512=exact, metrics_sha256=vae.digest(path))
     return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--prior-dropped", action="store_true", help="M7-2 null-slot beam comparison")
     args = parser.parse_args()
     torch.set_num_threads(2)
     if args.smoke_test:
         with tempfile.TemporaryDirectory(dir=vae.ROOT) as tmp:
             train(data_v4(Path(tmp), True))
-            result = evaluate(data_v4(Path(tmp), True))
+            result = evaluate(data_v4(Path(tmp), True), drop=args.prior_dropped)
             assert result["val_512"]["count"] == 3
     else:
         os.environ["HF_HUB_OFFLINE"] = "1"
-        evaluate(data_v4(Path(os.environ["WORK_ROOT"])))
+        evaluate(data_v4(Path(os.environ["WORK_ROOT"])), drop=args.prior_dropped)
