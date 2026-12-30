@@ -1,0 +1,70 @@
+# M6-1 only. Overlay the selected sections of default_t4, never modify M1-M5.
+partitions:
+  seed: 42
+  retention: 256
+  fold_chebi: 2048
+  fold_pubchem: 1024
+alignment:
+  freeze_text_layers: 2
+  checkpoint_threshold_mib: 11264
+  noise_std: 0.05
+  margin: 0.10
+  rank_weight: 0.25
+  phases:
+    broad:
+      epochs: 6
+      validate: [1, 3, 5, 6]
+      warmup_fraction: 0.05
+      lr_text: 4.0e-5
+      min_lr_text: 1.0e-5
+      lr_proj: 5.0e-4
+      min_lr_proj: 5.0e-5
+    hard:
+      epochs: 22
+      validate: [1, 5, 10, 15, 18, 20, 22]
+      warmup_fraction: 0.05
+      lr_text: 2.0e-5
+      min_lr_text: 1.0e-6
+      lr_proj: 2.0e-4
+      min_lr_proj: 5.0e-6
+mlp_baseline:
+  epochs: 60
+  validate: [1, 10, 20, 30, 40, 50, 60]
+flow_prior:
+  epochs: 30
+  validate: [10, 20, 30]
+  sample_steps: 32
+  cfg_scale: 2.0
+hybrid_decoder:
+  freeze_text_layers: 0
+  checkpoint_threshold_mib: 12288
+  batch_size: 64
+  grad_accum: 2
+  grad_clip: 1.0
+  label_smoothing: 0.03
+  chem_drop_prob: 0.15
+  ema_decay: 0.999
+  warmup_fraction: 0.05
+  weight_decay: 0.01
+  beam_size: 10
+  length_penalty: 0.6
+  replay_rows: 4591
+  cooldown_epoch: 26
+  fold_admission_epoch: 4
+  phases:
+    broad:
+      epochs: 8
+      validate: [1, 3, 4, 6, 8]
+      retention: [3, 8]
+      lr_text: 3.5e-5
+      min_lr_text: 1.0e-5
+      lr_dec: 3.0e-4
+      min_lr_dec: 5.0e-5
+    deep:
+      epochs: 30
+      validate: [1, 5, 10, 15, 20, 25, 28, 30]
+      retention: [10, 20, 25, 30]
+      lr_text: 2.5e-5
+      min_lr_text: 1.0e-6
+      lr_dec: 2.0e-4
+      min_lr_dec: 5.0e-6

@@ -8,22 +8,74 @@ mkdir -p /mnt/e/t2s_artifacts
 exec 9>/mnt/e/t2s_artifacts/.ssh.lock
 flock -w 10 9 || { echo "Another transfer in progress" >&2; exit 1; }
 if [[ $# != 2 ]]; then
-  echo "Usage: $0 <name> '<command>' | pull m1_v2_a|m2|m3|m4|m5_align|m5_hybrid | restore m4" >&2
+  echo "Usage: $0 <name> '<command>' | pull m1_v2_a|m2|m3|m4|m5_align|m5_hybrid|m6_1 | restore m4|m6_1" >&2
   exit 2
 fi
 host=${COLAB_SSH:-colab}
+# Optional grace period under the same lock, for a proxy still releasing its last client.
+if [[ -n ${T2S_SSH_GRACE:-} ]]; then
+  [[ $T2S_SSH_GRACE =~ ^[0-9]{1,3}$ ]] || exit 2
+  sleep "$T2S_SSH_GRACE"
+fi
 ssh_cmd=(ssh -o ConnectTimeout=60)
 if [[ -n ${COLAB_SSH_PORT:-} ]]; then ssh_cmd+=(-p "$COLAB_SSH_PORT"); fi
 # Unix socket only, no local weights/data.
 export T2S_SSH_SOCKET="/tmp/t2s-${UID}-$$"
 "${ssh_cmd[@]}" -nMfNS "$T2S_SSH_SOCKET" -o ControlPersist=8 "$host"
 trap '"${ssh_cmd[@]}" -S "$T2S_SSH_SOCKET" -O exit "$host"' EXIT
+if [[ $1 == snapshot && $2 == live ]]; then
+  # One foreground refresh only when the dashboard's 10s handshake keeps timing out.
+  # Its normal poller skips this locked interval. Use the same command and schema.
+  export PYTHONPATH="$PWD/scripts"
+  "${ssh_cmd[@]}" -S "$T2S_SSH_SOCKET" "$host" \
+    "$(python3 -c 'from dashboard_server import REMOTE; print(REMOTE)')" | python3 -c '
+import json, sys
+from pathlib import Path
+from dashboard_server import parse_remote
+snapshot = parse_remote(sys.stdin.read())
+out = Path("/mnt/e/t2s_artifacts/live_colab.json")
+tmp = out.with_suffix(".foreground.tmp")
+tmp.write_text(json.dumps(snapshot, allow_nan=False))
+tmp.replace(out)
+print(snapshot["active_log"])
+'
+  exit 0
+fi
 if [[ $1 == pull ]]; then
   bash scripts/pull_artifacts.sh runs "$2"
   exit 0
 fi
 if [[ $1 == restore && $2 == m4 ]]; then
   bash scripts/restore_m4.sh
+  exit 0
+fi
+if [[ $1 == restore && $2 == m6_1 ]]; then
+  # Cold VM only: restore the pinned inputs, never a partial M6 run or an M5 model.
+  remote=${COLAB_REMOTE_DIR:-/content/T2S-Text2Smiles}
+  ssh_cmd+=(-S "$T2S_SSH_SOCKET")
+  root=${WORK_ROOT:-$("${ssh_cmd[@]}" -n "$host" "cd '$remote' && source scripts/colab_env.sh && echo \"\$WORK_ROOT\"")}
+  [[ $root =~ ^/content/[a-zA-Z0-9_./-]+$ && $root != *..* ]]
+  "${ssh_cmd[@]}" -n "$host" "cd '$root' && test ! -e data/m6 && test ! -e checkpoints/stage6_align_v3"
+  cd /mnt/e/t2s_artifacts
+  archive=m5_external_clean.tar.gz
+  echo "417c4498ef7c6de64beeb13f61744e7b68438bd4b9467ca7c718b032788a9fcd  datasets/$archive" | sha256sum -c -
+  checks=()
+  for pair in m1_v2/best_a.pt:checkpoints/stage1_vae_v2/best_a.pt \
+      m1_v2/best.pt:checkpoints/stage1_vae_v2/best.pt \
+      m1_v2/vocab_selfies_v2.json:data/stage1_unlabeled/vocab_selfies_v2.json \
+      m1_v2/unlabeled_manifest.json:data/stage1_unlabeled/unlabeled_manifest.json \
+      m1_v2/unlabeled_manifest.json:runs/stage1_vae_v2/unlabeled_manifest.json \
+      m1_v2/best_a_metrics.json:runs/stage1_vae_v2/best_a_metrics.json \
+      m1_v2/metrics.json:runs/stage1_vae_v2/metrics.json \
+      m2/latent_stats.pt:latent_cache/latent_stats.pt "datasets/$archive:data/$archive"; do
+    src=${pair%:*}
+    dst=${pair#*:}
+    rsync -t --ignore-existing --partial-dir=.partial --rsync-path="mkdir -p '$root/${dst%/*}' && rsync" \
+      -e "${ssh_cmd[*]}" "$src" "$host:$root/$dst"
+    checks+=("$(sha256sum "$src" | cut -d' ' -f1)  $dst")
+  done
+  printf '%s\n' "${checks[@]}" | "${ssh_cmd[@]}" "$host" "cd '$root' && sha256sum -c -"
+  "${ssh_cmd[@]}" -n "$host" "cd '$root/data' && tar --skip-old-files --no-same-owner -xzf '$archive'"
   exit 0
 fi
 bash scripts/sync_to_colab.sh </dev/null

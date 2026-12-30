@@ -22,6 +22,45 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m6_1 ]]; then
+      # No split IDs, score shards, beam banks, latest states or caches go to Windows.
+      mkdir -p "$dest/m6_1"
+      cd "$dest/m6_1"
+      files=(checkpoints/stage6_align_v3/best.pt checkpoints/stage6_mlp_v3/best.pt
+             checkpoints/stage6_flow_control/best.pt checkpoints/stage6_hybrid_v3/best.pt
+             runs/stage6_m6_1/metrics.json)
+      names=(align_v3_best.pt mlp_v3_best.pt flow_v3_best.pt hybrid_v3_best.pt metrics.json)
+      hashes=$("${ssh_cmd[@]}" "$COLAB_SSH" "cd '$WORK_ROOT' && sha256sum ${files[*]}")
+      for i in "${!files[@]}"; do
+        rsync -tv --checksum --partial-dir=.partial --max-size=550m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/${files[i]}" "${names[i]}.new"
+      done
+      python3 - "$hashes" "${names[@]}" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+hashes = [line.split()[0] for line in sys.argv[1].splitlines()]
+names = sys.argv[2:]
+if len(hashes) != 5 or len(names) != 5:
+    raise SystemExit("Invalid M6-1 transfer")
+for name, expected in zip(names, hashes):
+    h = hashlib.sha256()
+    with Path(name + ".new").open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise SystemExit("Digest mismatch: " + name)
+    print("Verified", name, expected)
+r = json.loads(Path("metrics.json.new").read_bytes())
+if (not r["complete"] or not r["validation_only"] or r["val_512"]["count"] != 512
+        or r["fold_d"]["count"] != 3072 or any(r["splits"]["overlap"].values())
+        or r["negatives"]["overlap"] or r["checkpoint_sha256"] != dict(zip(names[:-1], hashes[:-1]))):
+    raise SystemExit("M6-1 incomplete, inconsistent or leaking")
+for name in names:
+    Path(name + ".new").replace(name)
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m5_hybrid ]]; then
       # Only the EMA checkpoint and aggregate reports. Never pull PCDes rows, caches or beams.
       mkdir -p "$dest/m5_hybrid"
@@ -255,7 +294,8 @@ PY
     fi
     [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid]" >&2; exit 1; }
     # M5-2 must go through the dedicated verified three-file backup above.
-    rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --exclude='stage5_hybrid_v2/' --exclude='pcdes/' --include='*/' \
+    rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --exclude='stage6_*/' --exclude='m6/' \
+      --exclude='stage5_hybrid_v2/' --exclude='pcdes/' --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"
     ;;

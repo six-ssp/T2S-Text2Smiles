@@ -1,5 +1,6 @@
 """Train the cached deterministic M3A baseline; --v2 uses the compact M5-1 cache."""
 import json
+import sys
 
 import torch
 
@@ -84,4 +85,8 @@ class CompactStage3(Stage3):
 
 
 if __name__ == "__main__":
-    main("mlp_baseline", CompactStage3)
+    if "--v3" in sys.argv:
+        from m6_priors import main as matched_main
+        matched_main("mlp_baseline")
+    else:
+        main("mlp_baseline", CompactStage3)

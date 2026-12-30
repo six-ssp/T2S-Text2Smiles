@@ -63,11 +63,12 @@ class ChemicalLatentHybridDecoder(nn.Module):
 
     @torch.no_grad()
     def decode_beam(self, ids, attention_mask, z_chem, bos_id, eos_id, beam_size=5,
-                    length_penalty=.6, max_len=None):
+                    length_penalty=.6, max_len=None, *, return_trace=False):
         """Return sorted [batch, beam, tokens] and normalized log probabilities.
 
         Length includes EOS but not BOS or post-EOS padding. Finished beams keep
         their score. Cross keys are identical within a prompt; only self KV move.
+        Optionally return raw logp, lengths, and parent slots [B,K,step].
         """
         if self.training:
             raise RuntimeError("Call eval() before cached inference")
@@ -83,6 +84,7 @@ class ChemicalLatentHybridDecoder(nn.Module):
         logp[:, 0] = 0.
         length = ids.new_zeros((b, k))
         done = length.bool()
+        parents = []
         offset = torch.arange(b, device=ids.device)[:, None]*k
         for i in range(min(max_len or self.max_len, self.max_len)-1):
             x = self.token_emb(seq[:, -1:]) + self.pos_emb.weight[i]
@@ -97,6 +99,8 @@ class ChemicalLatentHybridDecoder(nn.Module):
             norm = raw / length.float().pow(length_penalty).unsqueeze(-1)
             _, choice = norm.flatten(1).topk(k, dim=1)
             parent, token = choice // lp.size(-1), choice % lp.size(-1)
+            if return_trace:
+                parents.append(parent)
             logp = raw.flatten(1).gather(1, choice)
             length = length.gather(1, parent)
             done = done.gather(1, parent) | token.eq(eos_id)
@@ -107,7 +111,10 @@ class ChemicalLatentHybridDecoder(nn.Module):
                     cache["self"] = tuple(t.index_select(0, take) for t in cache["self"])
             if done.all():
                 break
-        return seq.view(b, k, -1), logp/length.clamp_min(1).float().pow(length_penalty)
+        result = seq.view(b, k, -1), logp/length.clamp_min(1).float().pow(length_penalty)
+        if return_trace:
+            return (*result, dict(raw_logp=logp, lengths=length, parents=torch.stack(parents, dim=-1)))
+        return result
 
     def decode_greedy(self, ids, attention_mask, z_chem, bos_id, eos_id, max_len=None):
         return self.decode_beam(ids, attention_mask, z_chem, bos_id, eos_id,
