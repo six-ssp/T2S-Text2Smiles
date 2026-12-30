@@ -22,6 +22,8 @@ def verify(report):
         if not r.get("complete", r.get("training_complete")) or len(r["history"]) != count:
             raise ValueError("Incomplete run: "+name)
     if (vae_run["val_len256"]["count"] != 3274 or align["online_bit_exact_rows"] != 3274
+            or align["negatives"]["overlap"] or align["negatives"]["count"] != 26015
+            or align["provenance"]["inputs"]["corpus_sha256"] != vae_run["source"]["corpus_sha256"]
             or align["provenance"]["inputs"]["stage1_sha256"] != vae_run["best_sha256"]
             or align["provenance"]["inputs"]["stats_sha256"] != vae_run["stats_sha256"]
             or mlp["provenance"]["stage2_sha256"] != align["best_sha256"]
@@ -48,6 +50,8 @@ def seal(root):
     report = {k: json.loads(p.read_bytes()) for k, p in paths.items()}
     verify(report)
     corpus = report["corpus"]
+    if vae.digest(paths["corpus"]) != report["vae"]["source"]["corpus_sha256"]:
+        raise ValueError("Training corpus seal changed")
     files = {root/CORPUS/name: sha for name, sha in corpus["sha256"].items()}
     files[root/"latent_cache"/VAE_RUN/"latent_stats.pt"] = report["vae"]["stats_sha256"]
     files[root/"latent_cache/stage7_align_v4/manifest.json"] = report["align"]["compact_sha256"]

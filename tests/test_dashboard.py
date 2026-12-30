@@ -111,6 +111,105 @@ def test_alignment_and_flow():
     json.dumps(flow, allow_nan=False)
 
 
+def test_m7_pipeline_epoch_progress_and_legacy_snapshot():
+    row = dict(run="stage7_hybrid_v4", phase="deep", epoch=35, global_step=18000, planned_epochs=40,
+               loss=.35, val_exact_256=.27, label_smoothing=0.,
+               retention=dict(val_exact_256=.08, val_nll_256=.39))
+    batch = dict(phase="deep", epoch=36, global_step=18100, batch=100, steps=240, loss=.3)
+    output = f"""__GPU__
+NVIDIA A800 80GB PCIe, 91, 21000, 81920, 61, 225
+__TMUX__
+m7_pipeline: 1 windows
+__LOGS__
+1780000000 4511 /root/autodl-tmp/t2s_work/logs/m7_pipeline.log
+1780000000 2311 /root/autodl-tmp/t2s_work/logs/m7_hybrid_v4.log
+__ACTIVE__
+/root/autodl-tmp/t2s_work/logs/m7_hybrid_v4.log
+__ROWS__
+{json.dumps(row)}
+{json.dumps(batch)}
+__TAIL__
+{json.dumps(batch)}
+__CHECKPOINTS__
+"""
+    assert "m7_pipeline.log" in dash.SCAN and "m7_hybrid_v4" in dash.SCAN
+    run = dash.parse_remote(output)["run"]
+    assert run["running"] and run["name"] == "m7_hybrid_v4"
+    assert len(run["history"]) == 1 and run["latest"]["label_smoothing"] == 0
+    assert run["progress"]["total_batches"] == 240 and run["progress"]["epoch"] == 36
+    assert run["summary"]["exact_match"] == .27 and run["summary"]["retention_exact"] == .08
+    assert run["latest"]["retention_nll"] == .39
+    snap = dict(run=dict(run, history=[row, batch], progress=None), tail=[json.dumps(batch)])
+    restored = dash.merge_snapshot(None, snap)["run"]
+    assert restored["progress"] == run["progress"] and restored["history"] == run["history"]
+    combined = dict(snap, logs=[dict(path="/logs/m7_vae_large.log", mtime=1),
+                                dict(path="/logs/m7_hybrid_v4.log", mtime=2)])
+    combined["run"] = dict(run, name="m7_pipeline", history=[
+        dict(run="stage7_vae_large", epoch=12), row, batch])
+    isolated = dash.merge_snapshot(None, combined)["run"]
+    assert isolated["name"] == "m7_hybrid_v4" and isolated["history"] == run["history"]
+    resumed = dash.parse_log([json.dumps(row), json.dumps(dict(row, loss=.5))])
+    assert len(resumed["history"]) == 1 and resumed["latest"]["loss"] == .5
+    hard = dash.parse_log("phase=hard epoch=1 batch=1/51 loss=0.5")
+    assert hard["phase"] == hard["progress"]["phase"] == "hard"
+    scored = dash.parse_log(['{"phase":"mlp_baseline","epoch":10,"val_mse":0.5}',
+                             '{"candidate":10,"val":{"morgan_fts":0.45,"val_mse":0.3}}'])
+    assert scored["latest"]["morgan_fts"] == .45 and scored["latest"]["val_mse"] == .5
+    corpus = dash.parse_log('{"paired_unique":180001}\n{"unlabeled_unique":400000}')
+    assert corpus["summary"] == dict(paired_count=180001, unlabeled_count=400000)
+    assert not corpus["history"]
+
+
+def test_m7_partial_and_consolidated_validation_only(tmp_path):
+    folder = tmp_path / "m7_1"
+    folder.mkdir()
+    overlap = dict.fromkeys(("val", "test_rdkit", "pcdes", "retention", "train_no_leak"), 0)
+    corpus = dict(paired_count=212345, unlabeled_count=400000, vocab_size=201, oov=dict(token_rate=.01),
+                  overlap=dict(paired=overlap, unlabeled=overlap))
+    vae = dict(training_complete=True, history=[dict(epoch=12, val_exact_512=.91)],
+               latent=dict(active_dims=1500), val_len256=dict(exact_match=.92), test=dict(exact_match=1.))
+    (folder / "manifest.json").write_text(json.dumps(corpus))
+    (folder / "vae_metrics.json").write_text(json.dumps(vae))
+    runs = dash.load_artifacts(tmp_path)["runs"]
+    assert runs["m7_corpus"]["complete"] and runs["m7_corpus"]["summary"]["overlaps"] == 0
+    assert runs["m7_vae_large"]["summary"]["exact_match"] == .92
+    assert runs["m7_vae_large"]["summary"]["active_dims"] == 1500
+    assert "m7_1" not in runs
+
+    def arm(n):
+        return dict(count=512, exact_count=n, exact_match=n/512, sparse_morgan=.65, inchi_exact_count=n+1)
+
+    hybrid = dict(training_complete=True, best_epoch=34, best_sha256="hybrid",
+                  history=[dict(phase="deep", epoch=e, val_exact_256=x) for e, x in ((34, .3), (40, .2))],
+                  leaders=dict(deep=dict(retention=dict(val_exact_256=.07))))
+    banks = {k: dict(raw=arm(141), weighted=arm(158), oracle=arm(262), scorable_oracle=arm(254))
+             for k in ("prefix8", "beam10", "beam16")}
+    val = dict(count=512, split="val_len256", greedy=arm(132), prior_dropped=arm(127), banks=banks)
+    align = dict(complete=True, val_len256={"t2m_r@1": .68, "m2t_r@1": .67}, online_bit_exact_rows=3274)
+    mlp = dict(complete=True, val_512=dict(morgan_fts=.32, val_mse=.35, val_mse_full=.34),
+               history=[dict(epoch=80, val_mse=.41, selection_val=dict(val_mse=.33, morgan_fts=.3))])
+    evaluation = dict(validation_only=True, complete=True, best_sha256="hybrid", val_512=val)
+    report = dict(corpus=corpus, vae=vae, hybrid=hybrid, align=align, mlp=mlp, evaluation=evaluation)
+    path = folder / "metrics.json"
+    path.write_text(json.dumps(report))
+    runs = dash.load_artifacts(tmp_path)["runs"]
+    assert runs["m7_mlp_v4"]["summary"]["val_mse"] == .34 and runs["m7_mlp_v4"]["latest"]["val_mse"] == .41
+    assert runs["m7_align_v4"]["summary"]["m2t_r@1"] == .67
+    assert runs["m7_hybrid_v4"]["summary"]["exact_match"] == .3
+    assert runs["m7_hybrid_v4"]["summary"]["retention_exact"] == .07
+    assert runs["m7_1"]["scope"] == "val_512" and runs["m7_1"]["complete"]
+    assert runs["m7_1"]["summary"]["exact_count"] == 158
+    assert runs["m7_1"]["banks"]["beam16"]["scorable_oracle"]["exact_count"] == 254
+    assert not runs["m7_1"].get("pcdes")
+    evaluation["best_sha256"] = "other"
+    path.write_text(json.dumps(report))
+    data = dash.load_artifacts(tmp_path)
+    assert "m7_1" not in data["runs"] and "mismatch" in data["errors"][0]
+    evaluation.update(best_sha256="hybrid", validation_only=False)
+    path.write_text(json.dumps(report))
+    assert "m7_1" not in dash.load_artifacts(tmp_path)["runs"]
+
+
 def test_m4_live_and_final(tmp_path):
     point = dict(epoch=5, val_exact_256=.2, val_valid_256=.99, val_morgan_256=.4, val_maccs_256=.5)
     live = dash.parse_log(json.dumps(point))
@@ -486,6 +585,8 @@ def test_offline_http(tmp_path, monkeypatch):
                           "PCDes · 外部零样本检索", "PCDes · 再排除无标签预训练集",
                           "M6-1B · Hybrid v3 验证", "M6-2 · 验证器对照", "仅 SMILES 对照",
                           "RDKit 神经符号", "ChEBI-20 · 锁定测试", "PCDes · 零样本迁移", "A800 已连接",
+                          "M7-1 · A800 扩展训练", "分子去重与防泄漏", "Hybrid v4 · 保留面板 R",
+                          "先验消融与候选重排", "可评分上限", "ChEBI 测试集与 PCDes 继续封存",
                           "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html

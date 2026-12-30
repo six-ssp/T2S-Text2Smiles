@@ -51,7 +51,11 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 #disks .pill{font:12px/1.6 var(--mono);padding:3px 9px}
 .notice:not(:empty){margin-top:12px;padding:9px 14px;color:var(--gold);font-size:13px;border-left:2px solid;background:#ffb6540c;overflow-wrap:anywhere}
 .sectionhead{margin:23px 0 12px}.heading>.icon{color:var(--mint);width:19px;height:19px}
-#pipeline{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px}
+#pipeline,#m7Pipeline{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px}
+#m7Pipeline .stage[data-run]{cursor:pointer;text-align:left;font:inherit;display:block}
+#m7Pipeline .stage[data-run]:hover{border-color:var(--mint)}
+#m7Metrics:not(:empty){margin-top:14px}
+#m7Metrics strong{color:var(--mint);font-weight:600}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):not(:nth-child(6n)):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
 .stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
@@ -85,8 +89,8 @@ tbody tr:hover{background:#253a5144}tr.active{background:#316d9c13;color:#a9d2ff
 .m5Grid .sub{padding:10px 12px;line-height:1.7}.m5Grid .gain{color:var(--mint)}.m5Grid .drop{color:var(--gold)}
 #hybridMetrics h3 b{color:var(--mint);font-family:var(--mono);margin-left:8px}
 #hybridMetrics article:first-child tr:last-child{color:var(--mint);background:#42dfbf0a}
-:is(#hybridMetrics,#m6Metrics) td:first-child{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
-#m6Metrics{grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
+:is(#hybridMetrics,#m6Metrics,#m7Metrics) td:first-child{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
+#m6Metrics,#m7Metrics{grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
 #m6Metrics th,#m6Metrics td{padding:9px 14px}
 #m6Metrics strong{color:var(--mint);font-weight:600}
 .bottom{display:grid;grid-template-columns:1.16fr 1fr;gap:16px;margin-top:22px}
@@ -102,8 +106,8 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
 @media(max-width:1230px){
  #telemetry{grid-template-columns:1fr .8fr 1.2fr .75fr .75fr;row-gap:18px}
  #telemetry .stat:nth-child(6){grid-column:span 2;border:0}#disks{grid-column:span 3;display:flex;flex-wrap:wrap}
- #pipeline{gap:10px;grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr))}
- .stage{padding:12px 10px}#pipeline .stage:after{display:none}
+ #pipeline,#m7Pipeline{gap:10px;grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr))}
+ .stage{padding:12px 10px}.stage:after{display:none}
  .chart{padding:13px 12px 8px}.hero{font-size:17px}.tools{gap:11px}
 }
 @media(max-width:1020px){
@@ -115,7 +119,7 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  .tools{gap:12px;justify-content:space-between;width:100%}.tools>span{order:3;width:100%;font-size:12px}
  #telemetry{grid-template-columns:1fr 1fr;padding:14px 0}
  #telemetry .stat{border:0;grid-column:auto}#telemetry .stat:nth-child(3),#disks{grid-column:1/-1}
- #pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}.stage:after{display:none}
+ #pipeline,#m7Pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}.stage:after{display:none}
  .m5Grid :is(th,td),#m6Metrics :is(th,td){padding:8px 7px}
  .charts{grid-template-columns:1fr}.chart{padding:16px}.stage h3{margin-top:7px}
  .sectionhead{flex-direction:column}.sectionhead .row,select{width:100%}#runInfo{gap:8px}
@@ -159,6 +163,13 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <div class="stat" id="disks"></div>
 </section>
 <div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
+<section id="m7" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M7-1 · A800 扩展训练</h2>
+ <span class="sub">仅验证与保留面板 R · ChEBI 测试集与 PCDes 继续封存</span></div>
+ <div id="m7Pipeline"></div>
+ <div id="m7Charts"></div>
+ <div class="m5Grid" id="m7Metrics"></div>
+</section>
 <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>训练阶段</h2><span class="sub" id="count"></span></div>
 <section id="pipeline"></section>
 <section id="m6" hidden>
@@ -179,11 +190,13 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <span class="sub">长度 ≤ 256 · 仅用验证集调权 · 测试集已在前序实验中使用</span></div>
  <div class="m5Grid" id="m5Metrics"></div>
 </section>
+<section id="trainingCharts">
 <div class="sectionhead">
  <div class="row"><h2 class="heading"><svg class="icon"><use href="#pulse"/></svg>训练曲线</h2>
  <select id="run" aria-label="选择训练任务"></select></div><div id="runInfo"></div>
 </div>
 <section class="charts" id="charts"></section>
+</section>
 <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>阶段对比</h2><span class="sub">最终评估或最近一次验证 · 文本到分子的检索召回率</span></div>
 <div class="panel tableBox"><table><thead><tr><th>任务 / 评估范围</th><th>轮次</th><th>损失</th><th>精确重建率 (Exact Match)</th><th>指纹相似度 (Morgan FTS)</th><th>指纹相似度 (MACCS FTS)</th><th>有效率</th><th>R@1</th><th>R@5</th><th>R@10</th><th>μ 标准差</th><th>活跃维度</th></tr></thead><tbody id="rows"></tbody></table></div>
 <section class="bottom">
@@ -222,8 +235,16 @@ const stages = [
  ['m6_1','M6-1B','Hybrid v3 混合解码',/^(m6_?1|stage6_hybrid)/i],
  ['m6_2','M6-2','神经符号验证器',/^(m6_?2|stage6_verifier)|verifier|smiles_only|neuro_symbolic/i]
 ];
-const stageFor = name => stages.slice().reverse().find(s=>s[3].test(name))?.[0];
-const epoch = r => r?.epoch!=null ? (({broad:'预',deep:'调',hard:'难',smiles_only:'对照',neuro_symbolic:'符号'})[r.phase]||r.phase||'')+r.epoch : '—';
+const m7Stages = [
+ ['m7_corpus','语料','分子去重与防泄漏',/^(m7|stage7)_(corpus|sources)/i],
+ ['m7_vae_large','阶段 1','化学空间 · 48×32',/^(m7|stage7)_vae/i],
+ ['m7_align_v4','阶段 2','大批次对齐 · 512',/^(m7|stage7)_(align|backbone)/i],
+ ['m7_mlp_v4','阶段 3A','MLP v4 直接映射',/^(m7|stage7)_mlp/i],
+ ['m7_hybrid_v4','阶段 4/5','Hybrid v4 双记忆',/^(m7|stage7)_hybrid/i],
+ ['m7_1','验证 512','先验消融与束搜索',/^(m7|stage7)_(eval|m7_1|1$)/i]
+];
+const stageFor = name => [...stages,...m7Stages].reverse().find(s=>s[3].test(name))?.[0];
+const epoch = r => r?.epoch!=null ? (({broad:'预',deep:'调',hard:'难',vae:'重建',mlp_baseline:'映射',smiles_only:'对照',neuro_symbolic:'符号'})[r.phase]||r.phase||'')+(r.phase_epoch??r.epoch) : '—';
 let state, remote, live, runs, selected, manualChoice=false, refreshing=false;
 const hostLabel=()=>state.colab.host==='a800'?'A800':'Colab';
 
@@ -244,6 +265,7 @@ function telemetry(){
  $('disks').innerHTML=Object.entries(state.disks).map(([d,v])=>pill(
    (d==='C:'?'C 盘剩余':d==='E:'?'E 盘剩余':d+' 剩余')+' '+fixed(v.free_gb,1)+' GB',v.status)).join('');
  const warnings=state.local.errors.map(e=>'本地数据读取失败：'+e.split(': ')[0]);
+ if(!state.local.m7_version&&!$('m7').hidden)warnings.push('重启看板服务后可读取 M7-1 分阶段归档与完整进度。');
  if(runs.m5_hybrid?.scope==='test'&&!runs.m5_hybrid.chebi)warnings.push('已读取 ChEBI-20 摘要。手动重启看板服务后可查看 PCDes 对照。');
  if((runs.m6_1||runs.m6_2)&&!c.host)warnings.push('手动重启看板服务后可查看 M6 对照与 A800 监控。');
  if(busy) warnings.unshift('Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据');
@@ -297,6 +319,76 @@ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${ti
    <table><thead><tr>${headers.map(v=>'<th>'+v+'</th>').join('')}</tr></thead>
    <tbody>${rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>
    <p class="sub">${note}</p></article>`;
+
+function m7Comparison(){
+ const active=stageFor(live?.name);
+ const visible=state.colab.host==='a800'||m7Stages.some(([key])=>runs[key]||key===active);
+ if(!visible&&$('m7Charts').firstChild)$('m5').after($('trainingCharts'));
+ $('m7').hidden=!visible;
+ if(!visible)return;
+ if(!$('m7Charts').firstChild)$('m7Charts').append($('trainingCharts'));
+ const current=key=>key===active&&(live.running||!runs[key])?live:runs[key];
+ $('m7Pipeline').innerHTML=m7Stages.map(([key,id,name])=>{
+   const run=current(key), m=run?.summary||{}, p=run?.progress;
+   const running=key===active&&live.running;
+   const status=running?(state.colab.online?'running':state.colab.snapshot_at?'snapshot':'stale'):
+     run?.complete?'completed':run?'snapshot':'pending';
+   const label=status==='running'&&key==='m7_1'?'评估中':status==='running'&&key==='m7_corpus'?'处理中':stageLabels[status];
+   let value='等待数据';
+   if(key==='m7_corpus'&&m.paired_count)value=size(m.paired_count)+' 对描述与分子';
+   else if(key==='m7_1'&&m.exact_count!=null)value='Beam=10 · '+size(m.exact_count)+' / 512';
+   else if(key==='m7_1'&&m.decoded)value='Beam='+size(m.beam)+' · '+size(m.decoded)+' / '+size(m.count);
+   else if(p)value=epoch(p)+' · '+fixed(100*p.batch/p.total_batches,0)+'%';
+   else if(key==='m7_align_v4'&&m['t2m_r@1']!=null)value='文→分 R@1 · '+pct(m['t2m_r@1']);
+   else if(key==='m7_mlp_v4'&&m.val_mse!=null)value='MSE · '+fixed(m.val_mse);
+   else if(m.exact_match!=null)value='精确匹配 · '+pct(m.exact_match);
+   else if(run?.latest?.epoch!=null)value=epoch(run.latest)+' · 损失 '+fixed(m.loss);
+   else if(running)value=({encode:'编码分子',prepared:'准备训练',export:'导出池化向量'})[run.phase]||'正在准备';
+   const choice=run?.history?.length||p?(run===live?':live':key):null;
+   const info='<span class="between"><b>'+id+'</b>'+pill(label,status)+'</span><h3>'+name+'</h3><p>'+esc(value)+'</p>';
+   return choice?'<button class="stage '+status+'" data-run="'+choice+'" title="查看训练曲线">'+info+'</button>':
+     '<article class="stage '+status+'">'+info+'</article>';
+ }).join('');
+ const corpus=current('m7_corpus')?.summary, vae=current('m7_vae_large')?.summary;
+ const align=current('m7_align_v4'), mlp=current('m7_mlp_v4')?.summary, hybrid=current('m7_hybrid_v4');
+ const val=runs.m7_1;
+ let html='';
+ if(corpus?.paired_count||vae?.exact_match!=null){
+   html+=table('语料审计与分子重建',['外部配对','无标签并集','词表','验证 OOV','重叠数'],
+     [[size(corpus?.paired_count),size(corpus?.unlabeled_count),size(corpus?.vocab_size),pct(corpus?.oov),size(corpus?.overlaps)]],
+     '重叠按完整 InChIKey 统计。重建精确率 <strong>'+pct(vae?.exact_match)+'</strong> · Morgan '+fixed(vae?.morgan_fts)+
+     ' · 有效率 '+pct(vae?.validity)+' · 活跃维度 '+size(vae?.active_dims)+' / 1,536');
+ }
+ if(align?.summary?.['t2m_r@1']!=null||mlp?.val_mse!=null){
+   const recall=[['t2m','文本→分子'],['m2t','分子→文本']].map(([key,label])=>
+     [label,...[1,5,10].map(k=>pct(align?.summary?.[key+'_r@'+k]))]);
+   html+=table('双向检索 · 验证集 3,274 条',['方向','R@1','R@5','R@10'],recall,
+     (align?.backbone?esc(align.backbone)+'<br>':'')+
+     'MLP v4 · 全量验证 MSE '+fixed(mlp?.val_mse)+' · 验证 512 条 Morgan '+fixed(mlp?.morgan_fts));
+ }
+ const panel=(hybrid?.history||[]).filter(r=>r.retention);
+ if(panel.length){
+   const hits=v=>Number.isFinite(v)?size(Math.round(v*256)):'—';
+   const rows=panel.map(r=>[esc(epoch(r)),hits(r.val_exact_256),fixed(r.val_nll_256),
+      hits(r.retention.val_exact_256),fixed(r.retention.val_nll_256),fixed(r.label_smoothing,2)]);
+   html+=table('Hybrid v4 · 保留面板 R',['轮次','验证命中','验证 NLL','R 命中','R NLL','平滑'],
+     rows,'每组 256 条。只用验证集选优，R 用于观察遗忘。'+(hybrid?.best_epoch?
+     '最佳微调第 '+size(hybrid.best_epoch)+' 轮，R 命中 '+hits(hybrid.summary.retention_exact)+'，NLL '+fixed(hybrid.summary.retention_nll)+'。':''));
+ }
+ if(val?.validation_only&&val?.complete){
+   const rows=[['greedy','贪心 · 48 槽'],['prior_dropped','贪心 · 无先验']].map(([key,label])=>
+     [label,size(val[key].exact_count),size(val[key].inchi_exact_count),fixed(val[key].sparse_morgan),'—','—']);
+   for(const [key,label] of [['prefix8','前 8 项'],['beam10','Beam=10'],['beam16','Beam=16']]){
+      const b=val.banks[key];
+      rows.push([label,size(b.raw.exact_count)+' / <strong>'+size(b.weighted.exact_count)+'</strong>',
+        size(b.weighted.inchi_exact_count),fixed(b.weighted.sparse_morgan),
+        size(b.oracle.exact_count),size(b.scorable_oracle.exact_count)]);
+   }
+   html+=table('先验消融与候选重排 · 验证集 512 条',['解码','命中数','InChI','Morgan¹','上限','可评分上限'],
+     rows,'束搜索命中数：原始 / <strong>三信号 b=0.10</strong>。InChI 命中与 ¹稀疏计数 Morgan 取加权结果。前 8 项截取自 Beam=10，Beam=16 独立搜索。');
+ }
+ $('m7Metrics').innerHTML=html;
+}
 
 const armLabels={greedy:'贪心解码',raw:'原始束搜索',control:'三信号',
                  smiles_only:'仅 SMILES 对照',neuro_symbolic:'RDKit 神经符号',oracle:'候选上限'};
@@ -416,7 +508,9 @@ function comparison(){
  $('rows').innerHTML=entries.map(([name,r,isLive])=>{
    const s=r.summary, label=isLive?(state.colab.online?hostLabel():state.colab.snapshot_at?'本地快照':'缓存')+' · ':'';
    const testLabel=name==='m4'?'测试集 · Beam=8 三信号加权':'测试集';
-   const scope=name==='m6_1'&&r.scope==='val_512'?'验证集 512 条 · Beam=10 三信号':
+   const scope=['m6_1','m7_1'].includes(name)&&r.scope==='val_512'?'验证集 512 条 · Beam=10 三信号':
+     name==='m7_corpus'?'完整 InChIKey 去重':name==='m7_hybrid_v4'&&r.scope==='val_256'?'验证 256 条 · 最佳微调':
+     name==='m7_mlp_v4'&&r.scope==='val_512'?'验证集 512 条':
      name==='m6_2'&&r.scope==='test_len256'?'测试集 3,273 条 · '+armLabels[r.production.arm]:
      name==='m5_hybrid'&&['test','test_len256'].includes(r.scope)?'ChEBI-20 测试集 · Beam=10 三信号加权':
      ({test:testLabel,test_len256:'测试集（长度 ≤ 256）',val_all:'完整验证集',val_len256:'验证集（长度 ≤ 256）',validation:'验证集',val:'验证集'})[r.scope]||r.scope||(s.eval_epoch!=null?'评估轮次 '+epoch({phase:s.eval_phase,epoch:s.eval_epoch}):'');
@@ -538,7 +632,16 @@ function drawChart(card,group,rows,index){
 
 function charts(){
  const verifierSeries=metric=>[['smiles_only_'+metric,'仅 SMILES',1],['neuro_symbolic_'+metric,'RDKit 神经符号',0]];
- const config=selected?.verifier?[
+ const config=selected?.m7key==='m7_hybrid_v4'?[
+   ['训练损失与验证 NLL',[['loss','总损失',0],['val_nll_256','验证 NLL',1],['retention_nll','R NLL',2]]],
+   ['验证质量与保留率 · 256 条',[...groups[1][1],['retention_exact','R 精确率',4]]],
+   ['训练状态',[['lr_text','文本学习率',1],['lr_dec','解码学习率',0],['peak_vram_mb','峰值 MiB',2],['label_smoothing','标签平滑',3]]]
+ ]:selected?.m7key==='m7_mlp_v4'?[
+   ['MLP 损失',[['loss','总损失',0],['val_mse','验证 MSE',1]]],groups[1],groups[2]
+ ]:selected?.m7key==='m7_align_v4'?[
+   groups[0],['全量验证召回率',groups[1][1]],
+   ['训练状态',[['lr','文本学习率',1],['lr_proj','投影学习率',0],['peak_vram_mb','峰值 MiB',2],['amp_skips','AMP 跳步',3]]]
+ ]:selected?.verifier?[
    ['验证器训练损失',verifierSeries('loss')],['训练吞吐量 · 样本对/秒',verifierSeries('pairs_per_second')],
    ['峰值显存 · MiB',verifierSeries('peak_vram_mb')]
  ]:selected?.hybrid?[
@@ -555,8 +658,12 @@ function selectRun(){
    const broad=r.history.filter(pt=>pt.phase==='broad').at(-1);
    const deep=r.history.filter(pt=>pt.phase==='deep').at(-1);
    info.push('预 · 混合预训练 <b>'+esc(broad?.epoch??0)+'</b> → 调 · ChEBI-20 微调 <b>'+esc(deep?.epoch??0)+'</b>');
- }else if(row?.phase)info.push('阶段 <b>'+esc(({broad:'广域对齐',hard:'难负样本微调',...armLabels})[row.phase]||row.phase)+'</b>');
- if(row?.epoch!=null)info.push('轮次 <b>'+esc(row.epoch)+(r.planned_epochs?' / '+esc(r.planned_epochs):'')+'</b>');
+ }else if(row?.phase)info.push('阶段 <b>'+esc(({broad:'广域对齐',hard:'难负样本微调',vae:'分子重建',mlp_baseline:'MLP 映射',...armLabels})[row.phase]||row.phase)+'</b>');
+ if(row?.epoch!=null){
+   const localAlign=p&&r.m7key==='m7_align_v4';
+   const plan=localAlign?({broad:8,hard:25})[row.phase]:r.planned_epochs;
+   info.push((row.phase_epoch!=null?'总轮次 ':'轮次 ')+'<b>'+esc(row.epoch)+(plan?' / '+esc(plan):'')+'</b>');
+ }
  if(p){
    info.push(`批次 <b>${esc(p.batch)} / ${esc(p.total_batches)}</b><div class="bar"><i style="width:${widthPct(p.batch/p.total_batches*100)}"></i></div>`);
    if(p.loss!=null)info.push('损失 <b>'+fixed(p.loss)+'</b>');
@@ -568,7 +675,31 @@ function selectRun(){
 function render(snapshot){
  state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs=state.local.runs;
  // Older snapshot daemons retain raw JSON fields until their next restart.
- if(live)live.hybrid=['m5_hybrid','m6_1'].includes(stageFor(live.name));
+ if(live?.name==='m7_pipeline'){
+   const path=remote.logs?.find(entry=>/m7_(vae_large|align_v4|mlp_v4|hybrid_v4|eval)\.log$/.test(entry.path))?.path;
+   if(path){
+     live.name=path.split('/').pop().slice(0,-4);
+     const current=stageFor(live.name);
+     live.history=live.history.filter(r=>stageFor(r.run)===current||(current==='m7_hybrid_v4'&&r.batch));
+     const rows=live.history.filter(r=>!r.batch);
+     live.summary=Object.assign({},...rows);
+     live.latest=rows.at(-1)||{};
+     live.planned_epochs=live.latest.planned_epochs;
+     live.best_epoch=live.scope=null;
+   }
+ }
+ if(live)live.hybrid=['m5_hybrid','m6_1','m7_hybrid_v4'].includes(stageFor(live.name));
+ for(const [key] of m7Stages){
+   if(runs[key])runs[key].m7key=key;
+   if(live&&stageFor(live.name)===key)live.m7key=key;
+ }
+ if(live?.m7key&&!state.local.m7_version){
+   const last=live.history.at(-1);
+   if(last?.batch&&last.steps)live.progress={...last,total_batches:last.steps};
+   live.history=live.history.filter(r=>!r.batch);
+   live.latest=live.history.at(-1)||{};
+   if(runs.m7_1&&!runs.m7_1.validation_only)delete runs.m7_1;
+ }
  if(live?.hybrid&&live.progress){
    const line=remote.tail?.findLast(s=>s.includes('phase=')&&s.includes('batch='));
    const phase=line?.match(/\bphase=(broad|deep)\b/)?.[1];
@@ -579,20 +710,25 @@ function render(snapshot){
  }
  if(runs.m5_hybrid)runs.m5_hybrid.hybrid=true;
  if(runs.m6_1)runs.m6_1.hybrid=true;
- for(const r of [live,runs.m4,runs.m5_hybrid,runs.m6_1]) for(const point of r?.history||[]){
+ if(runs.m7_hybrid_v4)runs.m7_hybrid_v4.hybrid=true;
+ for(const r of [live,runs.m4,runs.m5_hybrid,runs.m6_1,runs.m7_hybrid_v4]) for(const point of r?.history||[]){
+   if(point.retention){
+     point.retention_exact=point.retention.val_exact_256;
+     point.retention_nll=point.retention.val_nll_256;
+   }
    if(point.lr==null&&Number.isFinite(point.lr_dec))point.lr=point.lr_dec;
    for(const [key,alias] of Object.entries({exact_match:'exact',morgan_fts:'morgan',maccs_fts:'maccs',validity:'valid'})){
      const v=point['val_'+alias+'_256'];
      if(Number.isFinite(v)){point[key]=v;if(!r.scope)r.summary[key]=v;}
    }
  }
- telemetry();pipeline();m6Comparison();hybridComparison();m5Comparison();comparison();
+ m7Comparison();telemetry();pipeline();m6Comparison();hybridComparison();m5Comparison();comparison();
  const selector=$('run'), prev=selector.value, names=Object.keys(runs);
  const options=names.map(name=>new Option('本地 · '+name,name));
  if(state.colab.enabled||live)options.unshift(new Option(hostLabel()+(state.colab.snapshot_at?' 本地快照':' 实时任务')+(live?.name?' · '+live.name:''),':live'));
  selector.replaceChildren(...options);
  if(manualChoice && options.some(o=>o.value===prev))selector.value=prev;
- else if(!live?.running&&!live?.history.length&&names.length)selector.value=names.at(-1);
+ else if(!live?.running&&!live?.history.length&&names.length)selector.value=names.findLast(key=>runs[key].history?.length)||names.at(-1);
  selectRun();
  $('logName').textContent=remote?.active_log||'暂无远程日志';
  const log=$('tail'),pos=log.scrollTop;
@@ -623,6 +759,10 @@ async function update(trigger=false){
  }
 }
 $('run').onchange=()=>{manualChoice=true;selectRun()};
+$('m7Pipeline').onclick=e=>{
+ const key=e.target.closest('[data-run]')?.dataset.run;
+ if(key){$('run').value=key;$('run').onchange();}
+};
 $('pcdesScope').onchange=hybridComparison;
 $('scroll').onchange=()=>{if($('scroll').checked)$('tail').scrollTop=$('tail').scrollHeight};
 $('refresh').onclick=()=>update(true);

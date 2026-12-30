@@ -52,11 +52,13 @@ ALIASES = {
     "morgan_fts": ("val_morgan_512", "val_morgan_256", "val_morgan", "morgan"),
     "maccs_fts": ("val_maccs_512", "val_maccs_256", "val_maccs", "maccs"),
     "validity": ("val_valid_512", "val_valid_256", "val_valid", "valid"),
+    "val_mse": ("val_mse_full",),
     **{f"t2m_r@{k}": (f"r@{k}", f"recall@{k}", f"t2m_r{k}", f"val_t2m_r@{k}")
        for k in (1, 5, 10)},
     **{f"m2t_r@{k}": () for k in (1, 5, 10)},
     **{key: () for key in ("loss", "recon_loss", "inv_loss", "flow_loss", "kl_raw",
-                           "mu_std", "active_dims", "lr", "global_step", "epoch")}
+                           "mu_std", "active_dims", "lr", "global_step", "epoch",
+                           "retention_exact", "retention_nll", "val_nll_256")}
 }
 
 
@@ -74,6 +76,11 @@ def metrics(row):
             if field in values and number(values[field]) is not None:
                 result[key] = number(values[field])
                 break
+    # Retention is diagnostic only. Never alias its exact rate to validation exact.
+    panel = section(row, "retention")
+    for name, key in (("retention_exact", "val_exact_256"), ("retention_nll", "val_nll_256")):
+        if number(panel.get(key)) is not None:
+            result[name] = number(panel[key])
     return result
 
 
@@ -242,6 +249,93 @@ def m62_comparison(run, report, external):
     run.update(pcdes=pcdes, complete=bool(report.get("complete") and external.get("complete")))
 
 
+def m7_corpus(meta):
+    summary = {k: number(meta.get(k)) for k in ("paired_count", "unlabeled_count", "vocab_size")}
+    summary["oov"] = number(section(meta, "oov").get("token_rate"))
+    blocked = ("val", "test_rdkit", "pcdes", "retention", "train_no_leak")
+    overlaps = [number(section(meta, "overlap", group).get(key))
+                for group in ("paired", "unlabeled") for key in blocked]
+    summary["overlaps"] = sum(overlaps) if None not in overlaps else None
+    return summary
+
+
+def m7_artifacts(folder, read, errors):
+    """Read individual verified pulls while training, then the consolidated M7 report.
+
+    Use a validation-only allowlist; do not inherit historical test headlines.
+    A phase's optimization can finish before the selected checkpoint has been scored.
+    """
+    archive = read(folder / "metrics.json") or {}
+
+    def report(name):
+        filename = "manifest.json" if name == "corpus" else name + "_metrics.json"
+        return section(archive, name) or read(folder / filename) or {}
+
+    runs = {}
+    corpus = report("corpus")
+    if corpus:
+        summary = m7_corpus(corpus)
+        ok = summary["overlaps"] == 0 and all(summary[k] for k in ("paired_count", "unlabeled_count", "vocab_size"))
+        runs["m7_corpus"] = dict(summarize({}, []), complete=bool(ok), summary=summary, scope="corpus")
+    for name, key in (("vae", "m7_vae_large"), ("align", "m7_align_v4"),
+                      ("mlp", "m7_mlp_v4"), ("hybrid", "m7_hybrid_v4")):
+        data = report(name)
+        if not data:
+            continue
+        rows = data.get("history")
+        rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        if name == "mlp":
+            rows = [{**r, **metrics(section(r, "selection_val")), "val_mse": r.get("val_mse")} for r in rows]
+        selected = data.get("best_epoch")
+        run = runs[key] = summarize(dict(best_epoch=selected), rows)
+        run.update(complete=bool(data.get("training_complete", data.get("complete"))),
+                   planned_epochs=run["latest"].get("planned_epochs"),
+                   elapsed=number(data.get("elapsed")), peak_vram_mb=number(data.get("peak_vram_mb")))
+        if name == "hybrid":
+            leader = section(data, "leaders", "deep")
+            val = next((r for r in rows if r.get("phase") == "deep" and r.get("epoch") == selected), {})
+            if val:
+                run["summary"].update(metrics(val))
+                run["summary"].update(metrics(dict(retention=section(leader, "retention"))))
+                run["scope"] = "val_256"
+            continue
+        scope = "val_512" if name == "mlp" else "val_len256"
+        val = section(data, scope)
+        if val:
+            run["scope"] = scope
+            run["summary"].update(metrics(val))
+        if name == "vae":
+            run["summary"].update(metrics(section(data, "latent")))
+        elif name == "align":
+            run["backbone"] = section(data, "config", "alignment").get("text_model_name")
+            run["replay_rows"] = number(data.get("online_bit_exact_rows"))
+        elif number(val.get("val_mse_full")) is not None:
+            run["summary"]["val_mse"] = number(val["val_mse_full"])
+    evaluation = report("evaluation")
+    if not evaluation:
+        return runs
+    hybrid_sha = report("hybrid").get("best_sha256")
+    val = section(evaluation, "val_512")
+    if (not evaluation.get("validation_only") or val.get("count") != 512
+            or val.get("split") != "val_len256" or hybrid_sha and evaluation.get("best_sha256") != hybrid_sha):
+        errors.append("m7_1/evaluation_metrics.json: validation scope or checkpoint mismatch")
+        return runs
+
+    def arm(row):
+        return {**scores(row), **{k: number(row.get(k)) for k in ("inchi_exact_count", "sparse_morgan")}}
+
+    banks = {width: {key: arm(section(val, "banks", width, key))
+                     for key in ("raw", "weighted", "oracle", "scorable_oracle")}
+             for width in ("prefix8", "beam10", "beam16")}
+    greedy = {key: arm(section(val, key)) for key in ("greedy", "prior_dropped")}
+    complete = bool(evaluation.get("complete")) and all(
+        "exact_match" in row and row.get("count") == 512
+        for rows in (*banks.values(), greedy) for row in rows.values())
+    runs["m7_1"] = dict(summarize({}, []), summary=banks["beam10"]["weighted"], banks=banks,
+                        **greedy, complete=complete, scope="val_512", validation_only=True)
+    return runs
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -265,6 +359,8 @@ def load_artifacts(root):
     diag = read(root / "m1_v2/v1_diag.json")
     for path in sorted(root.glob("*/metrics.json")):
         name = path.parent.name
+        if name == "m7_1":
+            continue
         digest = hashlib.sha256() if name == "m5_hybrid" else None
         report = read(path, digest)
         if report is None:
@@ -314,18 +410,19 @@ def load_artifacts(root):
     if diag and "m1" in runs:
         for key, value in metrics({"latent": diag.get("latent")}).items():
             runs["m1"]["summary"].setdefault(key, value)
-    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors)
+    runs.update(m7_artifacts(root / "m7_1", read, errors))
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=1)
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
-HYBRID_PHASE = re.compile(r"\bphase=(broad|deep)\b")
+HYBRID_PHASE = re.compile(r"\bphase=(broad|deep|hard)\b")
 FIELD = re.compile(r"([\w@]+)=([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
 PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
 
 
 def parse_log(lines, phase=None):
     """Keep phase-local epoch numbering; separate partial batches from history."""
-    history, final = [], {}
+    history, final, extra = [], {}, {}
     progress = planned = None
     for line in lines.splitlines() if isinstance(lines, str) else lines:
         line = line.strip()
@@ -341,20 +438,60 @@ def parse_log(lines, phase=None):
             if row.get("phase") and row["phase"] != phase:
                 phase, planned, progress = row["phase"], None, None
             planned = row.get("planned_epochs", planned)
-            if row.get("arm") and "batch" in row and number(row.get("steps")):
-                progress = dict(row, total_batches=row["steps"])
+            total = row.get("steps", row.get("total_batches", row.get("batches")))
+            if "batch" in row and number(total):
+                progress = dict(row, phase=phase, total_batches=total)
                 continue
-            if "completed_steps" in row:
+            if "paired_unique" in row or "unlabeled_unique" in row:
+                for key in ("paired", "unlabeled"):
+                    if key + "_unique" in row:
+                        extra[key + "_count"] = number(row[key + "_unique"])
+                continue
+            manifest = section(row, "corpus") or section(row, "reused")
+            if "paired_count" in manifest:
+                extra.update(m7_corpus(manifest))
+                continue
+            if row.get("beam") and row.get("decoded"):
+                extra.update({k: number(row.get(k)) for k in ("beam", "decoded", "count")})
+                continue
+            if row.get("run") == "stage7_m7_1":
+                hits = number(section(row, "val_512", "beam10").get("weighted"))
+                if hits is not None:
+                    extra.update(exact_count=hits, exact_match=hits/512)
+                continue
+            if "best_epoch" in row:
+                final.update(best_epoch=row["best_epoch"])
+            if "best" in row and section(row, "best").get("epoch"):
+                final.update(best_epoch=row["best"]["epoch"])
+            if "candidate" in row and "val" in row and phase == "mlp_baseline":
+                target = next((r for r in history if r.get("epoch") == row["candidate"]), None)
+                if target:
+                    target.update({k: v for k, v in metrics(section(row, "val")).items() if k != "val_mse"})
+                continue
+            if row.get("best_epoch") and "val_512" in row and phase == "mlp_baseline":
+                final.update(metrics(section(row, "val_512")))
+                continue
+            if "completed_steps" in row or (isinstance(row.get("leaders"), dict) and "epoch" not in row):
+                leader = section(row, "leaders", "deep") or section(row, "leaders", "hard")
+                if leader:
+                    final.update(best_epoch=leader.get("epoch"))
+                    extra.update(metrics(dict(retention=section(leader, "retention"))))
                 progress = None
                 continue
-            if (isinstance(row.get("leaders"), dict) and "epoch" not in row
-                    and isinstance(row["leaders"].get("deep"), dict)):
-                final.update(best_epoch=row["leaders"]["deep"].get("epoch"))
+            if "val_len256" in row and "epoch" not in row:
+                final.update(row)
                 progress = None
                 continue
             if "epoch" in row or "global_step" in row or "step" in row:
                 if phase:
                     row.setdefault("phase", phase)
+                if str(row.get("run")).startswith("stage7_") and isinstance(row.get("epoch"), int):
+                    # The stage log is append-only across --auto-resume. An
+                    # interruption after emit but before save can repeat an epoch.
+                    while (history and history[-1].get("run") == row["run"]
+                           and history[-1].get("phase") == phase and isinstance(history[-1].get("epoch"), int)
+                           and history[-1]["epoch"] >= row["epoch"]):
+                        history.pop()
                 history.append(row)
                 progress = None
             elif metrics(row) or "failures" in row or isinstance(row.get("samples"), list):
@@ -373,7 +510,9 @@ def parse_log(lines, phase=None):
             progress = {k: number(v) for k, v in FIELD.findall(line)}
             progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
                             phase=phase)
-    return dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
+    run = dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
+    run["summary"].update(extra)
+    return run
 
 
 # One line across Windows -> WSL. Prefer the newest tmux-backed log, falling
@@ -401,6 +540,14 @@ for f in "$root"/logs/*.log; do
   if tmux has-session -t "=${s%.log}" 2>/dev/null && { [ -z "$log" ] || [ "$f" -nt "$log" ]; }; then log=$f; fi;
 done;
 log=${log:-$newest};
+if [ "${log##*/}" = m7_pipeline.log ]; then
+  stage=;
+  for name in m7_vae_large m7_align_v4 m7_mlp_v4 m7_hybrid_v4 m7_eval; do
+    prefix="$root/logs/$name";
+    if [ -f "$prefix.log" ] && [ -f "$prefix.exit" ] && { [ -z "$stage" ] || [ "$prefix.exit" -nt "$stage.exit" ]; }; then stage=$prefix; fi;
+  done;
+  if [ -n "$stage" ]; then log="$stage.log"; fi;
+fi;
 echo __ACTIVE__; echo "$log";
 echo __ROWS__; if [ -n "$log" ]; then grep -E '^\{|^Phase [AB]:' "$log" || true; fi;
 echo; echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
@@ -431,7 +578,8 @@ def parse_remote(output):
     if run["progress"] and run["progress"]["phase"] != run["phase"]:
         run.update(phase=run["progress"]["phase"], planned_epochs=None)
     run["name"] = Path(active_log).stem
-    run["running"] = run["name"] in sessions
+    run["running"] = run["name"] in sessions or (
+        "m7_pipeline" in sessions and run["name"].startswith("m7_"))
     return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log,
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
@@ -482,6 +630,20 @@ def merge_snapshot(base, snap):
     sessions = data.get("tmux", [])
     name = report.get("name") or snap.get("run_name") or (
         Path(active).stem if active else old.get("name"))
+    if name == "m7_pipeline":
+        # A previous dashboard build followed tee's combined stdout. Recover
+        # the current stage by mtime; never draw VAE and aligner as one curve.
+        stages = {"m7_vae_large", "m7_align_v4", "m7_mlp_v4", "m7_hybrid_v4", "m7_eval"}
+        candidates = [entry for entry in data.get("logs", []) if isinstance(entry, dict)
+                      and Path(entry.get("path", "")).stem in stages]
+        if candidates:
+            active = max(candidates, key=lambda item: number(item.get("mtime")) or 0)["path"]
+            name = Path(active).stem
+            stage = "stage7_m7_1" if name == "m7_eval" else "stage7_" + name[3:]
+            rows = [r for r in report.get("history", []) if isinstance(r, dict) and r.get("run") == stage]
+            last = rows[-1] if rows else {}
+            report = dict(history=rows, running=report.get("running", name in sessions),
+                          phase=last.get("phase"), planned_epochs=last.get("planned_epochs"))
     if not name and len(sessions) == 1:
         name = sessions[0]
     if name != old.get("name"):
@@ -495,6 +657,10 @@ def merge_snapshot(base, snap):
     history = report.get("history", snap.get("history", old.get("history", [])))
     if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
         raise ValueError("invalid history")
+    m7 = str(name).startswith(("m7_", "stage7_"))
+    if m7:
+        # Older daemons put JSON batch messages in the epoch array.
+        history = [r for r in history if "batch" not in r]
     phase = report.get("phase") or (history and history[-1].get("phase")) or old.get("phase")
     tail = parse_log(data.get("tail", []) if has_tail else [], phase)
     if "history" not in report and "history" not in snap:
@@ -518,6 +684,14 @@ def merge_snapshot(base, snap):
         None if "history" in report else old.get("progress"))
     run.update(name=name, progress=report.get("progress", progress),
                running=report.get("running", name in sessions))
+    if m7:
+        if tail["progress"]:
+            run["progress"] = tail["progress"]
+        for key in ("paired_count", "unlabeled_count", "vocab_size", "oov", "overlaps",
+                    "beam", "decoded", "count", "exact_count"):
+            value = report.get("summary", {}).get(key, tail["summary"].get(key))
+            if number(value) is not None:
+                run["summary"][key] = number(value)
     data["run"] = run
     return data
 
@@ -655,6 +829,8 @@ def main():
                         help="WSL SSH alias and matching workspace (default: colab)")
     parser.add_argument("--write-snapshot", action="store_true",
                         help="Use one short SSH poll and atomically publish live_<host>.json")
+    parser.add_argument("--once", action="store_true",
+                        help="Print one dashboard state as JSON, without binding an HTTP port")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
     if args.smoke_test:
@@ -666,6 +842,10 @@ def main():
         parser.error("--poll-interval must be positive and finite")
     telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote,
                           args.write_snapshot, args.remote_host)
+    if args.once:
+        telemetry.refresh()
+        print(json.dumps(telemetry.snapshot(), allow_nan=False))
+        return
     with DashboardServer((args.host, args.port), telemetry) as server:
         print(f"Dashboard: http://{args.host}:{server.server_port}/", flush=True)
         try:
