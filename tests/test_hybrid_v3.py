@@ -41,6 +41,32 @@ def test_schedule_and_full_replay_cycle(v3):
         v3.replay_indices(5, 1, 6)
 
 
+def test_locked_lineage_is_sealed_and_cannot_resume_v3(v3, tmp_path):
+    with pytest.raises(ValueError, match="lineage"):
+        v3.DataV3(tmp_path, True, "unknown")
+    data = v3.DataV3(tmp_path, True, "m5_v2")
+    assert v3.train(data) == 2
+    h, report = v3.load_best(v3.DataV3(tmp_path, True, "m5_v2"))
+    assert h.source["prior_lineage"] == "m5_v2"
+    assert report["fold_d"]["identity"]["source"] == report["source"] == h.source
+    for split in ("test_len256", "test_rdkit", "pcdes"):
+        with pytest.raises(ValueError, match="Reserved"):
+            data.pooled(split, locked=True)
+    other = v3.HybridV3(v3.DataV3(tmp_path, True))
+    with pytest.raises(ValueError, match="resume"):
+        v3._resume(other, h.save / "latest.pt")
+    with pytest.raises(ValueError, match="stale"):
+        v3.load_best(other.data)
+
+
+def test_locked_lineage_rejects_substituted_report_before_loading(v3, tmp_path):
+    report = tmp_path / "runs/stage5_align_v2/metrics.json"
+    report.parent.mkdir(parents=True)
+    report.write_text("{}")
+    with pytest.raises(ValueError, match="pinned"):
+        v3.DataV3(tmp_path, prior_lineage="m5_v2")
+
+
 def test_gate_and_predicted_slots_only(v3, tmp_path):
     h = v3.HybridV3(tiny(v3, tmp_path))
     assert not any(p.requires_grad for p in h.mlp.parameters())

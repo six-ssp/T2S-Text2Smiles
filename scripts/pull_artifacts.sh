@@ -22,6 +22,78 @@ case "${1:-m0}" in
       "$COLAB_SSH:$WORK_ROOT/data/chebi20/" "$dest/m0/"
     ;;
   runs)
+    if [[ ${2:-} == m6_fold || ${2:-} == m6_1b ]]; then
+      # m6_fold can run immediately after B3. Only this sealed training bank
+      # leaves Colab; the teacher and both validation banks are hash-only.
+      [[ $WORK_ROOT =~ ^/content/[a-zA-Z0-9_./-]+$ && $WORK_ROOT != *..* ]]
+      mkdir -p "$dest/m6_1"
+      cd "$dest/m6_1"
+      files=(runs/stage6_hybrid_v3/fold_d_beams.pt)
+      names=(fold_d_beams.pt)
+      remote_only=(checkpoints/stage6_hybrid_v3/broad_ep3_ema.pt)
+      if [[ $2 == m6_1b ]]; then
+        files+=(checkpoints/stage6_hybrid_v3/best.pt runs/stage6_m6_1/metrics.json)
+        names+=(hybrid_v3_best.pt metrics.json)
+        remote_only+=(runs/stage6_m6_1/val_512_beams.pt runs/stage6_m6_1/val_512_beams16.pt
+                      data/m6/splits.json data/m6/m6_negatives.json)
+      fi
+      seal=$("${ssh_cmd[@]}" "$COLAB_SSH" "cat '$WORK_ROOT/runs/stage6_hybrid_v3/fold_d_seal.json'")
+      hashes=$("${ssh_cmd[@]}" "$COLAB_SSH" "cd '$WORK_ROOT' && sha256sum ${files[*]} ${remote_only[*]}")
+      for i in "${!files[@]}"; do
+        rsync -tv --checksum --partial-dir=.partial --max-size=550m -e "${ssh_cmd[*]}" \
+          "$COLAB_SSH:$WORK_ROOT/${files[i]}" "${names[i]}.new"
+      done
+      python3 - "$seal" "$hashes" "${names[@]}" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+seal = json.loads(sys.argv[1])
+hashes = [line.split()[0] for line in sys.argv[2].splitlines()]
+names = sys.argv[3:]
+if (len(names), len(hashes)) not in ((1, 2), (3, 8)):
+    raise SystemExit("Invalid M6-1B SHA-256 response")
+for name, expected in zip(names, hashes):
+    h = hashlib.sha256()
+    with Path(name + ".new").open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise SystemExit("Digest mismatch: " + name)
+    print("Verified", name, expected)
+
+identity = seal["identity"]
+source = identity["source"]
+if (seal["bank_sha256"] != hashes[0] or seal["count"] != 3072 or identity["count"] != 3072
+        or not hashes[len(names)] == seal["teacher_sha256"] == identity["teacher_sha256"]
+        or identity["split"] != "fold_d" or identity["broad_epoch"] != 3
+        or identity["beam_size"] != 10 or identity["length_penalty"] != .6
+        or source["prior_lineage"] != "m5_v2"
+        or source["align_sha256"] != "d0ff70e9f7ec740453ad27cfbbde3481b028fcee5a0ef7bd09a3d45adcd7fe32"
+        or source["mlp_sha256"] != "06c9d3f851766e25979131daf17634440992842e3ac58c73e533502e7495c66d"
+        or source["metrics_sha256"] != "f164aa9b4293f0d1fa8d63c92d347cb81de377f5f4d79d9beeb8ede9ab20277e"):
+    raise SystemExit("Wrong M5-1 provenance, teacher or Fold D seal")
+if len(names) == 3:
+    r = json.loads(Path("metrics.json.new").read_bytes())
+    h, val = r["hybrid"], r["val_512"]
+    if (not r["complete"] or not r["validation_only"] or r["prior_lineage"] != "m5_v2"
+            or not h["training_complete"] or len(h["history"]) != 38 or h["source"] != source
+            or not h["fold_d"] == r["fold_d"] == seal or h["teacher_sha256"] != seal["teacher_sha256"]
+            or not h["best_sha256"] == h["leaders"]["deep"]["sha256"] == hashes[1]
+            or r["checkpoint_sha256"] != {"hybrid_v3_best.pt": hashes[1]}
+            or val["count"] != 512 or val["split"] != "val_len256"
+            or [val["banks"][b]["bank_sha256"] for b in ("beam10", "beam16")] != hashes[4:6]
+            or not r["splits_sha256"] == source["splits_sha256"] == hashes[6]
+            or r["negatives_sha256"] != hashes[7] or r["negatives"]["overlap"]
+            or any(r["splits"]["overlap"].values())):
+        raise SystemExit("M6-1B incomplete, inconsistent or leaking")
+elif Path("metrics.json").exists() and json.loads(Path("metrics.json").read_bytes())["fold_d"] != seal:
+    raise SystemExit("Refusing to mix a new Fold D bank with an earlier backup")
+# Publish metrics last, after all hashes and cross-file bindings have passed.
+for name in names:
+    Path(name + ".new").replace(name)
+PY
+      exit 0
+    fi
     if [[ ${2:-} == m6_1 ]]; then
       # No split IDs, score shards, beam banks, latest states or caches go to Windows.
       mkdir -p "$dest/m6_1"
@@ -292,12 +364,12 @@ print("Verified best.pt", checksum.hexdigest())
 PY
       exit 0
     fi
-    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid]" >&2; exit 1; }
+    [[ $# == 1 ]] || { echo "Usage: $0 runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid|m6_1|m6_fold|m6_1b]" >&2; exit 1; }
     # M5-2 must go through the dedicated verified three-file backup above.
     rsync -av -e "${ssh_cmd[*]}" --prune-empty-dirs --exclude='stage6_*/' --exclude='m6/' \
       --exclude='stage5_hybrid_v2/' --exclude='pcdes/' --include='*/' \
       --include=metrics.json --include='*manifest*.json' --include=best.pt --exclude='*' \
       "$COLAB_SSH:$WORK_ROOT/" "$dest/"
     ;;
-  *) echo "Usage: $0 [m0|runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid]]" >&2; exit 1 ;;
+  *) echo "Usage: $0 [m0|runs [m1|m1_v2 [metadata]|m1_v2_a|m2|m3|m4|m5_align|m5_hybrid|m6_1|m6_fold|m6_1b]]" >&2; exit 1 ;;
 esac

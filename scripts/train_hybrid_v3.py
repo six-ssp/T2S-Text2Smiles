@@ -18,22 +18,26 @@ from cache_latents_v3 import checked_split
 from m6_fold_bank import (BANK, LOCK, TEACHER, check_seal, digest_json, generate_bank,
                           headroom, seal_fold)
 from m6_priors import PriorData
-from m6_splits import COUNTS
+from m6_splits import COUNTS, M6Data
 from stage3 import Stage3, emit, read_pt, vae
 from train_hybrid_decoder import buckets
-from train_hybrid_v2 import HybridV2, checkpoint_text, optimization, recover_best
+from train_hybrid_v2 import M51_SHA, HybridV2, checkpoint_text, optimization, recover_best
+from t2s.models.alignment import ResidualProjector
 
 RUN = "stage6_hybrid_v3"
 CHECKPOINT_INTERVAL = 500
 
 
 class DataV3(PriorData):
-    """Only pooled v3 features are exposed. No test loader, even behind a flag."""
+    """Only pooled features are exposed. No test loader, even behind a flag."""
 
-    def __init__(self, root, smoke=False):
+    def __init__(self, root, smoke=False, prior_lineage="m6_v3"):
+        if prior_lineage not in ("m6_v3", "m5_v2"):
+            raise ValueError("Unknown prior lineage")
+        self.prior_lineage = prior_lineage
         if smoke:
             Stage3.__init__(self, root, True)
-            self.tok.fit(["[Cl][Br]"])
+            self.tok.fit(["[Cl][Br][I][F][H][P][S][Si][B][=N][=O]"])
             _, tiny, val, _ = vae.tiny_data()
             self.rows = dict(train_no_D=tiny[:3], pubchem_train_no_D=tiny[3:5],
                              fold_d=tiny[5:7], retention=tiny[7:], val_len256=val)
@@ -43,7 +47,9 @@ class DataV3(PriorData):
                     r.update(description="synthetic " + r["smiles"], source="pubchem" if pub else "chebi",
                              cid=name+str(i), inchikey=r["smiles"])
                 vae.encode_rows(self.tok, [], rows, self.cfg["data"]["max_mol_len"])
-            self.source = self.provenance
+            self.source = dict(self.provenance, prior_lineage=prior_lineage)
+        elif prior_lineage == "m5_v2":
+            self._locked_v2(root)
         else:
             super().__init__(root, False)
             self.proj.to(self.device)
@@ -72,6 +78,52 @@ class DataV3(PriorData):
             for p in c["phases"].values():
                 p.update(epochs=1, validate=[1], retention=[1])
 
+    def _locked_v2(self, root):
+        """Bind the original MLP training manifest separately from the new inference cache."""
+        from m6_pooled import CACHE, load_pooled
+
+        self.root, self.smoke = root, False
+        self.cache = root / CACHE
+        report = root / "runs/stage5_align_v2/metrics.json"
+        if vae.digest(report) != M51_SHA:
+            raise ValueError("Not the pinned M5-1 report")
+        m5 = json.loads(report.read_bytes())
+        self.cfg = m5["config"]
+        vae.set_seed(self.cfg["project"]["seed"])
+        data = M6Data(root, self.cfg)
+        self.manifest, self._text = load_pooled(root, data.rows)
+        meta = self.manifest
+        self.provenance = m5["mlp_v2"]["provenance"]
+        if (meta["splits_sha256"] != data.splits_sha256 or meta["metrics_sha256"] != M51_SHA
+                or meta["align_sha256"] != m5["best_sha256"] or meta["mlp_sha256"] != m5["mlp_v2"]["best_sha256"]
+                or meta["mlp_provenance"] != self.provenance or data.lock["sha256"] != meta["stage1_sha256"]
+                or self.cfg["mlp_baseline"] != m5["mlp_v2"]["config"]["mlp_baseline"]):
+            raise ValueError("M5 prior/cache mismatch")
+        self.stage2 = root / "checkpoints/stage5_align_v2/best.pt"
+        self.mlp_path = root / "checkpoints/stage3a_mlp_v2/best.pt"
+        self.source = dict(self.provenance, prior_lineage=self.prior_lineage,
+                           pooled_manifest_sha256=vae.digest(self.cache / "manifest.json"),
+                           splits_sha256=data.splits_sha256, metrics_sha256=M51_SHA,
+                           align_sha256=meta["align_sha256"], mlp_sha256=meta["mlp_sha256"],
+                           text_init="stage5_align_v2/best.pt", frozen_mlp="stage3a_mlp_v2/best.pt",
+                           holdout_scope="hybrid updates only: D excluded B1-3; R excluded throughout",
+                           upstream="align v2: full paired pool including D/R; MLP v2: eligible ChEBI incl. ChEBI D")
+        self.folder, self.rows, self.val_rows = data.folder, data.rows, data.val
+        self.train_smiles = {r["smiles"] for r in vae.read_rows(data.folder / vae.TRAIN)}
+        self.tok, self.vae_path = data.tok, data.path
+        self.device, self.enabled, self.dtype = data.device, data.enabled, data.dtype
+        self.mean, self.std = (data.stats[k].to(self.device) for k in ("z_mean", "z_std"))
+        # Use a separate frozen projection for reranking, not the evolving text copy.
+        state = torch.load(self.stage2, weights_only=True, map_location="cpu", mmap=True)
+        if state["config"] != self.cfg:
+            raise ValueError("Changed M5 alignment configuration")
+        c = self.cfg["alignment"]
+        self.proj = ResidualProjector(c["chem_in_dim"], c["proj_hidden_dim"], c["align_dim"])
+        prefix = "project.chem_proj."
+        self.proj.load_state_dict({k[len(prefix):]: v for k, v in state["model"].items()
+                                   if k.startswith(prefix)})
+        self.proj.eval().requires_grad_(False).to(self.device)
+
     def pooled(self, name, locked=False):
         if name not in COUNTS:
             raise ValueError("Reserved split")
@@ -79,6 +131,8 @@ class DataV3(PriorData):
         if self.smoke:
             rng = torch.Generator().manual_seed(42 + list(COUNTS).index(name))
             return rows, torch.randn(len(rows), self.cfg["alignment"]["align_dim"], generator=rng).half()
+        if self.prior_lineage == "m5_v2":
+            return rows, self._text[name]
         shard = checked_split(self.cache, name, rows, self.cfg, self.shards[name]["sha256"])
         return rows, shard["e_text"]
 
@@ -525,22 +579,23 @@ def train(data, resume=None, auto=False):
     return p["global_step"]
 
 
-def smoke():
+def smoke(prior_lineage="m6_v3"):
     torch.set_num_threads(2)
     with tempfile.TemporaryDirectory(dir=vae.ROOT) as tmp:
-        data = DataV3(Path(tmp), True)
-        assert train(data) == train(DataV3(Path(tmp), True), auto=True) == 2
+        data = DataV3(Path(tmp), True, prior_lineage)
+        assert train(data) == train(DataV3(Path(tmp), True, prior_lineage), auto=True) == 2
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--prior-lineage", choices=("m6_v3", "m5_v2"), default="m6_v3")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--resume", type=Path)
     group.add_argument("--auto-resume", action="store_true")
     args = parser.parse_args()
     if args.smoke_test:
-        smoke()
+        smoke(args.prior_lineage)
     else:
         import fcntl
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -551,4 +606,4 @@ if __name__ == "__main__":
         # OS releases this advisory file lock on an unclean process exit.
         with (folder / "train.lock").open("a") as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            train(DataV3(root), args.resume, args.auto_resume)
+            train(DataV3(root, prior_lineage=args.prior_lineage), args.resume, args.auto_resume)

@@ -94,11 +94,15 @@ def generate_bank(h, model, ds, count, *, beam=10, drop=False, progress=None, id
     """
     if model.training or not 0 < count <= len(ds["tokens"]):
         raise ValueError("Expected eval mode and nonempty input")
+    if identity and identity.get("width", identity.get("beam_size", beam)) != beam:
+        raise ValueError("Beam width disagrees with requested bank identity")
     tok = h.data.tok
     order = sorted(range(count), key=lambda i: len(ds["tokens"][i]))
     alpha, limit = h.c["length_penalty"], h.c["max_mol_len"]
     setup = dict(identity=identity, order_sha256=digest_json(order), beam=beam, count=count, drop=drop)
-    state = dict(setup=setup, parts=[], seconds=0., retries=0, batch=32 if beam > 1 else 128)
+    # Bound the number of live KV slots, including for the independent B16 search.
+    batch = min(32, max(1, 320 // beam)) if beam > 1 else 128
+    state = dict(setup=setup, parts=[], seconds=0., retries=0, batch=batch)
     if progress is not None:
         if not identity:
             raise ValueError("Score shards require immutable source identity")
@@ -221,6 +225,7 @@ def seal_fold(h, ema, teacher_sha256):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", required=True, action="store_true")
-    parser.parse_args()
+    parser.add_argument("--prior-lineage", choices=("m6_v3", "m5_v2"), default="m6_v3")
+    args = parser.parse_args()
     from train_hybrid_v3 import smoke
-    smoke()
+    smoke(args.prior_lineage)
