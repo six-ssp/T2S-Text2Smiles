@@ -2,57 +2,59 @@
 
 # T2S-Text2Smiles
 
-**Text-Guided Molecular Generation via Aligned Chemical Latents, Hard-Negative Reranking & Dual-Memory Decoding**
+**From scientific descriptions to molecular structures: dual-memory generation and RDKit-guided verification**
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-FP16-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
+![PyTorch AMP](https://img.shields.io/badge/PyTorch-FP16_%2F_BF16-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
 ![RDKit and SELFIES](https://img.shields.io/badge/RDKit-SELFIES-167D73?style=flat-square)
-![Single Colab T4 15GB](https://img.shields.io/badge/Single_Colab_T4-15_GB-497A20?style=flat-square&logo=nvidia&logoColor=white)
-![Zero-leakage ChEBI-20 by InChIKey](https://img.shields.io/badge/ChEBI--20-Zero--Leakage_by_InChIKey-126B83?style=flat-square)
+![T4 and A800](https://img.shields.io/badge/NVIDIA-T4_%2F_A800-497A20?style=flat-square&logo=nvidia&logoColor=white)
+![ChEBI-20 InChIKey audit](https://img.shields.io/badge/ChEBI--20-InChIKey_audit-126B83?style=flat-square)
 ![License not specified](https://img.shields.io/badge/License-not_specified-64748B?style=flat-square)
 
-[Results](docs/RESULTS.md) · [PCDes](docs/RESULTS.md#pcdes--external-zero-shot-transfer) · [Design](docs/DESIGN.md) · [Dashboard](#live-monitoring-dashboard) · [Reproduction](#reproducing-each-stage)
+[Results](docs/RESULTS.md) · [PCDes](#pcdes--external-zero-shot-benchmark) · [M6 design](docs/M6_RESEARCH.md) · [Dashboard](#live-monitoring-dashboard) · [Run M6](#reproduce-m6) · [All stages](#reproducing-each-stage)
 
 </div>
 
 ## Key Findings
 
-- **ChEBI-20:** weighted Beam=10 recovered **809/3,273 (24.72%)** eligible test structures, up from 526 (16.07%) with M4-B and the v2 scorer. The top-eight prefix recovered **811**; using all ten slightly improved FCD instead.
-- **External transfer:** on 583 filtered PCDes test prompts, weighted exact recovery rose from **3 to 10**. Text→molecule Recall@1 rose from **16.81% to 26.42%**. Both models used their ChEBI validation weights without retuning.
-- **Chemical memory:** keeping the predicted prior recovered 122 rather than 117 references on 512 ChEBI validation prompts. The same hybrid matched **2/8** hand-written descriptions, down from 3/8 for M4-B.
+- **Locked ChEBI-20 result: 882/3,273 (26.95%).** Validation retained the three-signal Beam=10 rule. It recovered 73 more molecules than M5-2 Beam=10. No tested arm reached 30% on test.
+- **Matched experiment:** the RDKit verifier recovered **911 (27.83%)** versus **888 (27.13%)** for SMILES alone. Both used the same candidates and fusion weights. These are diagnostic results: the RDKit arm added only three validation hits at width 10, below the five required to replace the locked rule.
+- **External transfer:** on 570 PCDes structures disjoint from paired training and the M1 unlabeled set, exact recovery rose from **3** (M4-B) to **10** (M5-2) to **21** (M6). Adding RDKit did not change which references were recovered.
 
 ## Architecture Overview
 
 ```mermaid
-flowchart LR
-    V["M1 · ChemVAE<br/>Phase A EMA"]
-    A["M5-1 · SciBERT v2<br/>Frozen alignment"]
-    P["Frozen MLP v2<br/>32 × 24 prior"]
-    T["SciBERT copy<br/>12 trainable layers"]
-    H["M5-2 · Hybrid v2<br/>Chemical + token memory"]
-    R["Beam = 10<br/>Log likelihood + cosine + MBR"]
-    V -->|"decoder init"| H
-    A -->|"pooled text"| P -->|"32 slots"| H
-    A -->|"initialize"| T -->|"tokens"| H
-    H --> R
-    V -.->|"re-encode"| R
-    A -.->|"frozen scorer"| R
-    R -->|"ChEBI validation weights"| E["ChEBI test<br/>PCDes transfer"]
+flowchart TD
+    Q["Scientific description"]
+    Q --> A["Frozen SciBERT v2 → MLP v2"]
+    Q --> T["Adapted SciBERT copy"]
+    A -->|"32 × 24 prior"| H["M6-1B · Hybrid v3<br/>ChemVAE decoder + text attention"]
+    T -->|"token memory"| H
+    H --> B["Beam search → canonical isomeric SMILES"]
+    B --> S["Three signals<br/>LM + re-encoded cosine + Morgan consensus"]
+    B --> D["RDKit applied to candidate only"]
+    B --> V["M6-2 · Prompt + SMILES<br/>matched control"]
+    B --> N["M6-2 · Prompt + SMILES + RDKit<br/>neuro-symbolic arm"]
+    D --> N
+    S --> R["Rank each arm on the same candidates<br/>Width and weights fixed on validation"]
+    V -->|"control logit"| R
+    N -->|"alternative logit"| R
+    R --> E["ChEBI-20 test · Eight probes · PCDes"]
     classDef learned fill:#eaf3ff,stroke:#3876a1,color:#163956
     classDef decode fill:#e2f5ee,stroke:#27846d,color:#134c3d
-    class V,A,P,T learned
-    class H,R,E decode
+    class A,T,H,V,N learned
+    class B,D,S,R,E decode
 ```
 
 ### Architecture & Key Design Choices
 
-**Align once, compare priors.** We initialize the text tower from `allenai/scibert_scivocab_uncased` and train it with symmetric InfoNCE against ChemVAE latents. M3 compares a deterministic MLP with conditional Rectified Flow using the same frozen encoders. M5-1 separately tests MLP v2 on pooled features from the new aligner.
+**Predict a chemical prior.** Symmetric InfoNCE aligns `allenai/scibert_scivocab_uncased` with ChemVAE latents. M3 compares a deterministic MLP and conditional Rectified Flow under the same frozen encoders. M6-1B keeps the M5-1 aligner and MLP v2 fixed. The prior comes from text alone.
 
-**Score the decoded molecule.** The M4-B decoder reads a predicted chemical prior and the original description at each step. Its ranker combines length-normalized log probability, cosine after re-encoding the molecule, and minimum Bayes risk (MBR) consensus by Morgan similarity. M5-1 changes the ranker, **not** the decoder, MLP v1 prior or eight candidates.
+**Generate a short list.** Hybrid v3 reads the prior and a separate, trainable SciBERT copy. It starts from the M1 Phase A decoder, mixes ChEBI-20 and PubChemSTM for eight epochs, then trains for 30 more with 15% PubChemSTM replay. [M6-1B](docs/M6_1_RUN.md) selected the final EMA by greedy validation exact, breaking a tie with Morgan.
 
-**Adapt the decoder without moving its scorer.** M5-2 trains a separate copy of all 12 SciBERT layers with the decoder, first on PubChemSTM and ChEBI-20, then on ChEBI-20 alone. The original aligner and MLP remain frozen. Only the text determines the chemical prior; the reference molecule never enters the decoder.
+**Verify the decoded graph.** Each [cross-encoder](src/t2s/models/verifier.py) starts from the original SciBERT, not the paired alignment checkpoint. Both use case-sensitive SMILES characters. Only the neuro-symbolic arm reads the [typed RDKit fields](src/t2s/utils/symbolic.py). Neither sees beam rank, generation scores, negative source or target features. When any usable pair exceeds 512 positions, both verifiers abstain for the entire prompt.
 
-## Benchmark Progression · M0 → M5-2
+## Benchmark Progression · M0 → M6-2
 
 **Data and reconstruction** · M0 retained **26,252** training rows after excluding 147 with held-out InChIKeys; 26,015 fit the length budget. M5-1 added **120,000** PubChemSTM pairs with zero InChIKey or CID overlap across all three ChEBI splits. These checks do not cover every paper in SciBERT pretraining.
 
@@ -71,7 +73,7 @@ flowchart LR
 | M2 | v1 | Test | 63.49 / 89.43 / 93.55 | 63.21 / 90.31 / 94.07 |
 | M5-1 | v2 · hard negatives | Test | 63.95 / 90.99 / 95.36 | 64.93 / 91.38 / 95.20 |
 
-**Generation** · Exact counts compare canonical SMILES. The MLP v2 comparison is validation-only: latent MSE fell from 0.4392 to 0.4196, while FCD increased slightly.
+**Generation** · Exact counts compare canonical isomeric SMILES. Morgan uses radius-2, 2,048-bit fingerprints and scores invalid predictions as zero. M6-1B supplied the generator; all its test rows were measured in the single locked M6-2 evaluation.
 
 | Stage | Method | Split | Exact ↑ | Morgan ↑ | FCD ↓ |
 |:--|:--|:--|--:|--:|--:|
@@ -87,62 +89,109 @@ flowchart LR
 | M5-1 | M4-B Beam=8 · v2 reranking | Test | 526 (16.07%) | 0.5994 | 0.5712 |
 | M5-2 | Hybrid v2 · greedy | Test | 725 (22.15%) | 0.6039 | 0.7229 |
 | M5-2 | Beam=10 · raw (also top-8 raw) | Test | 765 (23.37%) | 0.6453 | 0.5242 |
-| M5-2 | Top-8 prefix · v2 reranking | Test | **811 (24.78%)** | **0.6592** | 0.4860 |
-| M5-2 | Beam=10 · v2 reranking | Test | 809 (24.72%) | 0.6591 | **0.4836** |
+| M5-2 | Top-8 prefix · v2 reranking | Test | 811 (24.78%) | 0.6592 | 0.4860 |
+| M5-2 | Beam=10 · v2 reranking | Test | 809 (24.72%) | 0.6591 | 0.4836 |
+| M6-1B | Hybrid v3 · greedy | Test | 791 (24.17%) | 0.6221 | 0.6657 |
+| M6-1B | Beam=10 · raw | Test | 837 (25.57%) | 0.6587 | 0.4907 |
+| M6-1B | **Three signals · locked** | Test | **882 (26.95%)** | **0.6738** | **0.4384** |
+| M6-2 | + SMILES-only verifier | Test | 888 (27.13%) | 0.6758 | 0.4168 |
+| M6-2 | + RDKit neuro-symbolic verifier | Test | 911 (27.83%) | 0.6787 | 0.4086 |
 
-Three broad epochs mixed 120,000 PubChemSTM pairs with 26,015 ChEBI pairs. The deep phase ran 41 ChEBI-only epochs within its 110-minute budget. The epoch-35 EMA won on validation. On the first 512 eligible validation prompts, both candidate sets selected **0.25 × normalized log probability + 1 × cosine + 0.10 × Morgan consensus**. The top-eight prefix and all ten candidates share a search, not two independent runs.
+> **Scope.** Val = `val_len256` (3,274); Test = `test_len256` (3,273). The full `test_rdkit` denominator counts 26 overlength rows and one failed conversion as empty predictions. Test was previously seen across stages. [Full progression, ablations and selection rules →](docs/RESULTS.md)
 
-> **Scope.** Val = `val_len256` (3,274); Test = `test_len256` (3,273). With 27 exclusions counted as failures, weighted Beam=10 scores **809/3,300 (24.52%)**. ChEBI test was reused across stages; it is not an unseen holdout. [Full progression, ablations and selection rules →](docs/RESULTS.md)
+Beam=10 generated the exact graph for **1,573** eligible test prompts (48.06%). Against SMILES alone, RDKit corrected 68 selections and lost 45: **+0.70 percentage points** (10,000 paired bootstrap draws, 95% CI +0.06 to +1.34; nominal exact McNemar *p* = .038). This single-seed comparison did not change the validation decision.
+
+### Literature compatibility panel
+
+InChI equality can differ from strict SMILES identity. Sparse count Morgan averages **valid pairs only**, so the 27 empty predictions lower strict scores but do not enter this similarity mean. These are alternate metrics on the same predictions, not additional runs.
+
+| M6 rule | Strict exact / 3,300 | Strict Morgan / 3,300 | InChI exact / 3,273 | InChI exact / 3,300 | Sparse Morgan |
+|:--|--:|--:|--:|--:|--:|
+| Three signals · locked | 882 (26.73%) | 0.6683 | 890 (27.19%) | 890 (26.97%) | 0.6980 |
+| + SMILES only | 888 (26.91%) | 0.6703 | 896 (27.38%) | 896 (27.15%) | 0.6998 |
+| + RDKit | 911 (27.61%) | 0.6732 | 919 (28.08%) | 919 (27.85%) | 0.7023 |
+
+### M6-1B · How many answers are already in the beam?
+
+Archived T4 results on the first **512** eligible validation prompts. The three-signal rule uses 0.25 × length-normalized log probability + cosine after re-encoding + 0.10 × mean Morgan similarity to the other beams. The oracle counts prompts with at least one exact structure; it needs the reference and cannot select predictions in production.
+
+| Candidate bank | Raw exact | Three-signal exact | Morgan | Oracle exact | Available but missed |
+|:--|--:|--:|--:|--:|--:|
+| Prefix-8 of Beam=10 | 146 | 154 | 0.6895 | 252 | 98 |
+| Beam=10 | 146 | 154 | 0.6883 | 257 | 103 |
+| Independent Beam=16 | 146 | 153 | 0.6890 | 266 | 113 |
+
+### M6-2 · Why the control stayed locked
+
+The A800 regenerated both searches on the same 512 prompts. Each verifier used the RDKit arm’s validation-selected coefficients at that width. The width-16 control selected **zero** consensus weight, unlike the archived T4 row above.
+
+| Width | Control · exact / Morgan | SMILES only | RDKit | RDKit gain vs control |
+|:--|--:|--:|--:|--:|
+| 10 | 154 / 0.6882 | 156 / 0.6921 | 157 / 0.6951 | +3 |
+| 16 | 153 / 0.6877 | 155 / 0.6982 | 157 / 0.7006 | +4 |
+
+Neither gain reached five hits. The [evaluator](scripts/eval_m6_2.py) locked Beam=10 with weights **0.25 / 1 / 0.10 / 0** for LM, cosine, consensus and verifier respectively. Both diagnostic arms used **0.025** for the verifier. Shuffling the verifier prompts reduced RDKit fusion from 157 to 155 hits; removing them reduced it to 146. The generator and cosine scorer still used the original descriptions.
 
 ## PCDes · External Zero-Shot Benchmark
 
 We used the [official KV-PLM test indices](https://github.com/thunlp/KV-PLM/blob/83f6292f559fef4a17e179c9611c8e84a9d31905/Ret/sci_preprocess.py#L32-L41), with one released paragraph per structure. From 3,000 rows, **583** passed the length, vocabulary, structure and deduplication checks with no InChIKey overlap against PubChemSTM or any ChEBI split. Removing 13 structures seen in unlabeled Stage-1 training left **570**. These checks do not cover SciBERT pretraining.
 
-| PCDes subset | N | M4-B exact | M5-2 exact | M4-B Morgan | M5-2 Morgan |
-|:--|--:|--:|--:|--:|--:|
-| Paired-disjoint | 583 | 3 (0.51%) | 10 (1.72%) | 0.2392 | 0.2709 |
-| All-disjoint | 570 | 3 (0.53%) | 10 (1.75%) | 0.2394 | 0.2714 |
+| Method | Exact / 583 | Morgan | Exact / 570 | Morgan |
+|:--|--:|--:|--:|--:|
+| M4-B · Beam=8 | 3 | 0.2392 | 3 | 0.2394 |
+| M5-2 · Beam=10 | 10 | 0.2709 | 10 | 0.2714 |
+| **M6-1B · locked** | **22** | **0.3336** | **21** | **0.3326** |
+| M6-2 · SMILES only | 20 | 0.3287 | 19 | 0.3277 |
+| M6-2 · RDKit | 22 | 0.3286 | 21 | 0.3276 |
+| Oracle@10 · independent maxima | 55 | 0.4443 | 54 | 0.4448 |
 
-M4-B uses its locked v1 Beam=8 rule; M5-2 uses its locked v2 Beam=10 rule. On the 583 prompts, v2 text→molecule R@1/5/10 was **26.42 / 49.91 / 60.72%**, versus 16.81 / 37.22 / 49.06% for v1. Both generation BLEU scores fell despite higher exact and Morgan scores. [Source hashes, bidirectional retrieval and all generation arms →](docs/RESULTS.md#pcdes--external-zero-shot-transfer)
+The 570-row subset reuses the same predictions, with no PCDes training or retuning. RDKit tied the locked rule on exact hits but lowered Morgan. On 583 prompts, frozen v2 text→molecule retrieval reached **26.42 / 49.91 / 60.72%** at ranks 1/5/10. Retrieval ranks known structures; generation must first produce them. [Source hashes and paired results →](docs/RESULTS.md)
 
 ## Zero-Shot Molecule Showcase
 
-Four of the eight original prompts, with no worked examples. The same two structures were correct under both rules, but M5-2 lost the glucoside match. These examples are separate from PCDes; they were not screened for training overlap.
+On the [eight original descriptions](docs/M3_RESULTS.md#eight-hand-written-probes), exact recovery went from M3 **0/8** to M4-B **3/8**, M5-2 **2/8** and **4/8 for all M6 rules**. These examples were not screened for training overlap. Only four references appeared in the ten candidates, and all four were selected.
 
-| Target | M4-B · weighted Beam=8 | M5-2 · weighted Beam=10 | Check |
-|:--|:--|:--|:--|
-| 3-Fluoropyridine | `Fc1cccnc1` | `Fc1cccnc1` | Both exact |
-| Aspirin | `CC(=O)Oc1ccccc1C(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` | Both exact |
-| Methyl β-D-glucoside | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | `COC[C@H]1O[C@@H](O)[C@H](O)[C@@H](OC)[C@@H]1O` | Only M4-B exact |
-| Palmitic acid | `CCCCCCCCCCCCCCCCC(=O)O` | `CCCCCCCCCCCCCCCCCC(=O)O` | C17 and C18, not C16 |
+| Target | RDKit arm · predicted SMILES | Check |
+|:--|:--|:--|
+| Fluorobenzene | `Fc1ccccc1` | Exact |
+| 3-Fluoropyridine | `Fc1cccnc1` | Exact |
+| Aspirin | `CC(=O)Oc1ccccc1C(=O)O` | Exact |
+| L-serine | `C[C@@H](CO)NC(=O)CO` | One S center, but C5 rather than C3 and wrong connectivity |
+| β-Lactam | `O=C1CCCN1` | Five-membered ring, not four |
+| Methyl β-D-glucoside | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | Exact, including all five stereocenters |
+| Caffeine | `CNC(=O)c1c(N(C)C)[nH]c(=O)n1C` | C8H14N4O2, not C8H10N4O2 |
+| Palmitic acid | `CCCCCCCCCCCCCCCCCC` | C18 alkane, not C16 acid |
 
-The C18 acid has Morgan similarity 1.0000 to the C16 target. Exact match detects the extra carbons. [All eight prompts, stereo checks and cosine scores →](docs/RESULTS.md#m5-2-probe-comparison)
+For palmitic acid, the locked rule chose a C19 aldehyde. The RDKit arm shortened the chain to 18 but lost the oxygen. Neither could select the missing C16H32O2 graph.
 
 ## Live Monitoring Dashboard
 
 ```powershell
 # Windows PowerShell：若仪表盘已运行，直接打开网址，不要重复启动。
 cd E:\project\T2S-Text2Smiles
-python scripts/dashboard_server.py --port 8765 --poll-interval 45 --write-snapshot
+python scripts/dashboard_server.py --port 8765 --poll-interval 45 --remote-host a800 --write-snapshot
 # 浏览器打开 http://127.0.0.1:8765，查看训练曲线、检索召回率和重排结果。
-# 只保留一个 SSH 轮询进程；等待时读取 E:\t2s_artifacts\live_colab.json。
+# 只保留一个 SSH 轮询进程。A800 快照：E:\t2s_artifacts\live_a800.json。
+# Colab 请省略 --remote-host a800；仅查看本地存档时，改用 --no-remote。
 ```
 
 ## Repository Structure
 
 ```text
 T2S-Text2Smiles/
-├── configs/           default_t4.yaml · smoke_cpu.yaml · m5_align.yaml · m5_hybrid.yaml
+├── configs/           default_t4.yaml · smoke_cpu.yaml · M5 overlays · m6_1.yaml · m6_2.yaml
 ├── src/t2s/
-│   ├── models/        ChemVAE · alignment · flow_prior · hybrid_decoder
+│   ├── models/        ChemVAE · alignment · flow_prior · hybrid_decoder · verifier
 │   ├── data/          SMILES and SELFIES tokenizers
-│   └── utils/         RDKit metrics · checkpointing · AMP configuration
+│   └── utils/         RDKit descriptors and metrics · checkpointing · AMP configuration
 ├── scripts/
-│   ├── colab_job.sh   Source sync · tmux · verified artifact transfers
+│   ├── colab_job.sh · a800_job.sh   Source sync · tmux · verified transfers
 │   ├── dashboard_server.py
 │   ├── prepare_pubchemstm.py · m5_negatives.py · m5_beams.py
 │   ├── train_align_v2.py · cache_latents_v2.py · train_mlp_baseline.py · eval_m5.py
-│   └── train_hybrid_v2.py · eval_hybrid_v2.py · eval_pcdes_zeroshot.py
+│   ├── train_hybrid_v2.py · eval_hybrid_v2.py · eval_pcdes_zeroshot.py
+│   ├── m6_1_run.sh · train_hybrid_v3.py · eval_m6_1_val.py
+│   └── m6_verifier_data.py · train_verifier.py · eval_m6_2.py
 ├── dashboard/         Simplified Chinese monitoring UI
 ├── docs/              Design · stage reports · RESULTS.md
 ├── tests/             Offline smoke tests and regression checks
@@ -528,5 +577,109 @@ PCDes needs resuming, run just `python scripts/eval_pcdes_zeroshot.py`
 via `colab_job.sh`; both evaluations refuse to replace completed results.
 The verified pull publishes only `hybrid_v2_best.pt`, `metrics.json` and
 `pcdes_zeroshot.json` under `E:\t2s_artifacts\m5_hybrid`.
+
+</details>
+
+<a name="reproduce-m6"></a>
+
+<details><summary><strong>M6 · Hybrid v3 on T4, matched verifiers and a locked evaluation on A800</strong></summary>
+
+**Starting point.** Follow the [M6-1B T4 handoff](docs/M6_1_RUN.md#reproduction-verification-and-handoff)
+for the completed `m5_v2` lineage. The earlier interrupted alignment experiment
+is a separate run. Use the Broad-3 Fold D bank sealed **before** those rows
+entered hybrid training, never a replacement produced by the final decoder.
+The frozen M5-1 aligner had already seen D and the retention panel; these
+are holdouts for hybrid updates, not for every upstream component.
+
+On the A800, provision the following under `/root/autodl-tmp/t2s_work` **before** starting.
+The repository contains source, not the datasets or checkpoints.
+
+- `data/chebi20/` including the archived training views; `data/pubchemstm/`
+  with the clean JSONL and manifest; `data/pcdes/` with the pinned sources
+  and original selected-index manifest. [Source locks](scripts/m6_splits.py)
+  cover the reference files used for exclusion.
+- `data/stage1_unlabeled/` vocabulary and manifest, `latent_cache/latent_stats.pt`,
+  both Stage-1 v2 checkpoints, and `best.pt` from `stage5_align_v2`,
+  `stage3a_mlp_v2`, `stage5_hybrid_v2` and `stage6_hybrid_v3`. The Hybrid v3
+  checkpoint SHA-256 starts with `96c9048f`.
+- `runs/stage5_align_v2/metrics.json`, `runs/stage5_hybrid_v2/pcdes_zeroshot.json`,
+  `runs/stage6_m6_1/metrics.json` (`88e8db1d…`) and
+  `runs/stage6_hybrid_v3/fold_d_beams.pt` (`6db535c6…`).
+
+**Offline gate.** In PowerShell, use the local environment from M0. Keep all temporary files on E:.
+
+```powershell
+cd E:\project\T2S-Text2Smiles
+$env:PYTHONPATH="$pwd\.venv\m0;$pwd\src"
+python -m pytest -q tests/test_smoke.py --basetemp="$pwd\.pytest_tmp"
+python -m pytest -v --basetemp="$pwd\.pytest_tmp"
+python scripts/m6_verifier_data.py --smoke-test
+python scripts/train_verifier.py --smoke-test
+python scripts/eval_m6_2.py --smoke-test
+```
+
+**Remote jobs.** WSL needs the `a800` SSH alias and rsync. The remote
+environment uses `/root/miniconda3/bin/python`, tmux and the installed
+PyTorch, Transformers, RDKit, SELFIES and FCD packages.
+[`a800_env.sh`](scripts/a800_env.sh) sets `HF_ENDPOINT=https://hf-mirror.com`
+and places caches under `WORK_ROOT`. Check free space on both mounts and
+keep total workspace usage under 18 GB. Sync is one-way to
+`/root/autodl-tmp/T2S-Text2Smiles`; unlike the Colab wrapper it is explicit.
+
+Each `run` returns **before** completion. Execute one line at a time and
+repeat `status NAME` until the last line is **0** before advancing.
+The complete logs are in `$WORK_ROOT/logs/<name>.log`.
+
+```bash
+cd /mnt/e/project/T2S-Text2Smiles
+ssh a800 'df -h / /root/autodl-tmp; du -sh /root/autodl-tmp/t2s_work; nvidia-smi'
+bash scripts/a800_job.sh sync
+bash scripts/a800_job.sh run sci 'bash scripts/a800_scibert.sh'
+bash scripts/a800_job.sh status sci
+bash scripts/a800_job.sh run groups 'ulimit -n 65536 && python scripts/m6_verifier_data.py --workers 40'
+bash scripts/a800_job.sh status groups
+bash scripts/a800_job.sh run train 'python scripts/train_verifier.py --arm smiles_only --auto-resume && python scripts/train_verifier.py --arm neuro_symbolic --auto-resume'
+bash scripts/a800_job.sh status train
+bash scripts/a800_job.sh run suite 'CUDA_VISIBLE_DEVICES= pytest -v --basetemp="$WORK_ROOT/tmp/pytest_m62"'
+bash scripts/a800_job.sh status suite
+# Fresh workspace only. Never replay a completed evaluation.
+bash scripts/a800_job.sh run eval 'python scripts/eval_m6_2.py'
+bash scripts/a800_job.sh status eval
+bash scripts/a800_job.sh pull
+```
+
+**Training audit.** Group assembly replays the M6 partition and checks the
+split hash (`6d2bcf74…`). The historic PubChem latent digest is provenance;
+the verifier does not regenerate or read those latents. Inspect
+`data/m6/verifier_groups.json` for counts, exclusions and overlap checks.
+Of 3,072 Fold D positives, 48 exceeded the joint length limit. Replacing
+them with 39 other ChEBI and nine other PubChemSTM prompts gave **3,024
+Fold D + 5,159 ChEBI + 4,105 PubChemSTM** groups (98,304 pairs). No candidate
+key overlapped the ChEBI validation/test, PCDes 583 or retention blocklists.
+The two arms use the same groups and candidate permutations, fresh SciBERT
+weights with embeddings and layers 0–3 frozen, and the same listwise
+loss plus 0.20 × pairwise hinge loss. [Training](configs/m6_2.yaml) uses
+8 groups × 8 candidates × 2 accumulation steps per update on A800,
+BF16 with TF32 enabled and gradient clipping at 1.0. The T4 fallback
+uses scaled FP16 and smaller microbatches.
+
+On an intact workspace `--auto-resume` restores `latest.pt` at a whole
+optimizer step. Each arm's `best.pt` is the fixed third epoch, not a
+validation winner. Check that the initial model and order hashes agree.
+
+**Lock once.** On `val_len256[:512]`, compare independent width-10 and
+width-16 searches. The ranker uses
+`0.25 × LM + cosine + b × consensus + d × verifier`,
+with `b ∈ {0, .10, .25}` and `d ∈ {0, .025, .05, .10, .15}`.
+The positive-weight arm must add at least five exact hits, improve
+exact rate + Morgan and lose no more than .002 Morgan. The wider search
+also needs to pass the latency gate. Check `runs/stage6_verifier/weights.json`
+and `weights.lock.sha256`; do not tune on ChEBI test, probes or PCDes.
+
+**Backup.** The pull verifies SHA-256 for exactly five files under
+`E:\t2s_artifacts\m6_2`: `verifier_smiles_best.pt`, `verifier_neuro_best.pt`,
+`weights.json`, `metrics.json` and `pcdes_zeroshot.json`. The inference
+exports cannot resume training. Datasets, candidate banks and optimizer
+states stay on the remote data volume.
 
 </details>

@@ -1,5 +1,475 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M6-2 · Locked ranking experiment
+
+**The validation-selected rule remains M6-1B with three signals.**
+It recovered 882/3,273 exact structures (26.95%). Adding the RDKit
+verifier recovered 911 (27.83%), versus 888 (27.13%) for matched
+SMILES alone. Neither verifier cleared the five-hit validation gate.
+These two comparisons were locked in advance, not promoted after
+seeing test results. No method reached the 30% test target.
+
+The RDKit arm improved exact recovery on this previously seen ChEBI
+test set, but not on PCDes or the eight hand-written probes. These
+results use one training seed and one final evaluation.
+
+[Selection](#validation-lock-and-attribution) · [ChEBI](#one-locked-chebi-evaluation) · [Probes](#eight-original-hand-written-descriptions) · [PCDes](#pcdes--locked-external-transfer) · [Compatibility](#literature-compatibility-panel) · [Paired tests](#paired-uncertainty) · [Checksums](#verification-and-recovery)
+
+### What M6-1B changed
+
+The [completed replacement T4 run](M6_1_RUN.md) kept the **M5-1 v2**
+aligner and MLP frozen for priors and scoring. It trained a separate
+hybrid with direct text attention for eight broad and 30 deep epochs.
+Deep used 4,591 rotating PubChem examples per epoch and removed label
+smoothing in the final five epochs. Epoch 30 won the validation tiebreak.
+The interrupted v3-aligner experiment did not supply any M6-2 models.
+
+The archived T4 results below are **validation only**. Both independent
+widths use α = .6. Prefix-8 reuses the ten-candidate search and recomputes
+consensus. Oracle columns maximize each outcome independently.
+
+| T4 · 512 prompts | Exact | Morgan | MACCS | RDK | FCD ↓ | Oracle exact |
+|:--|--:|--:|--:|--:|--:|--:|
+| Greedy, no prior | 125 | .6286 | .8397 | .7230 | 2.0397 | — |
+| Greedy | 139 | .6451 | .8472 | .7320 | 1.9741 | — |
+| Prefix-8, three signals | 154 | .6895 | .8747 | .7726 | 1.7264 | 252 |
+| Beam-10, raw | 146 | .6706 | .8633 | .7568 | 1.7959 | 257 |
+| Beam-10, three signals | 154 | .6883 | .8747 | .7726 | 1.7389 | 257 |
+| Beam-16, raw | 146 | .6705 | .8626 | .7559 | 1.8044 | 266 |
+| Beam-16, three signals | 153 | .6890 | .8764 | .7737 | 1.7170 | 266 |
+
+### Matched verifier experiment
+
+The [A800 implementation](../scripts/train_verifier.py) differs from
+the T4 proposal in four predeclared ways: train SciBERT layers 4–11,
+use 12,288 groups, train three epochs at 16 groups/update, and include
+d = .15. Both arms started from the same original uncased SciBERT
+snapshot, without the pooler. Original embeddings and layers 0–3 were
+frozen. The prompt used up to 222 content WordPieces. Canonical
+isomeric SMILES used case-sensitive character IDs. Only the symbolic arm
+also received [typed RDKit fields](../src/t2s/utils/symbolic.py).
+Rank, beam scores, source and injection flags were not verifier inputs.
+
+| Group source | Requested | Retained or filled | Wrong beams | Chain | Stereo | Position | Element | Real alternatives |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| Sealed Fold D | 3,072 | 3,024 | 9,035 | 401 | 711 | 1,696 | 1,490 | 7,835 |
+| Other ChEBI | 5,120 | 5,159 | 0 | 894 | 2,067 | 2,454 | 2,520 | 28,178 |
+| Other PubChemSTM | 4,096 | 4,105 | 0 | 576 | 0 | 3,615 | 2,428 | 22,116 |
+
+**Why 48 replacements?** The 512-position symbolic input could not hold
+39 ChEBI and nine PubChem Fold-D positive pairs. The longest chemical
+sequence plus separators alone occupied 663 positions. Following
+[§3.4](M6_RESEARCH.md), we replaced whole groups from the same source
+rather than truncating structures. This excludes long pairs and can bias
+coverage. The other pools also skipped 96 ChEBI and 34 PubChem anchors.
+Of the retained D groups, 758 contained natural hits and 2,266 needed an
+injected positive. Nothing was injected into evaluation banks. The
+Broad-3 checkpoint generated the training beams **before any hybrid
+updates on D**. The earlier v2 alignment did not exclude D.
+
+The [builder](../scripts/m6_verifier_data.py) recovered the original split
+bytes (`6d2bcf74…`) and verified the entire bank (`6db535c6…`).
+It replayed identities and indices, carrying forward the T4 PubChem latent
+digest as provenance without re-exporting or using those tensors.
+Across **98,304 pairs**, 12,288 distinct prompts and 61,518 distinct
+InChIKeys, no selected key intersected the 7,167-key validation/test/PCDes
+deny union or the 256 retention keys. No edited negative matched a known
+paired training key. Real neighbors came from 23,967 ChEBI rows plus
+16,384 PubChem keys. The 4,116 positive keys also used as real alternatives
+make a pure real-vs-synthetic shortcut less reliable, not impossible.
+Stereo-only negatives required explicit cues; cues do not guarantee a
+unique answer. The audit flags 1,062 / 3,064 / 43 possible ambiguous
+stereo negatives across the three sources.
+
+The A800 used BF16 AMP, TF32 and gradient clipping at 1.0. Every update
+averaged two eight-group microbatches, with eight candidates per group.
+The loss was listwise cross-entropy plus 0.20 times mean negative hinge
+loss (margin .50). AdamW used weight decay .01, 5% warmup and cosine
+decay from 2e−5 to 2e−6 for the backbone and 2e−4 to 2e−5 for new
+parameters. Same seed (42), initial weights, group order and candidate
+permutations. No EMA, no epoch selection: both exports are step 2,304.
+
+
+| Arm | Epoch 1 loss | Epoch 2 | Epoch 3 | Final positive rank | Wall time (s) | Peak MiB |
+|:--|--:|--:|--:|--:|--:|--:|
+| Matched SMILES | 2.0713 | 1.9802 | 1.9329 | 3.35 | 275.65 | 10901.58 |
+| RDKit + SMILES | 2.0683 | 1.9577 | 1.8835 | 3.20 | 392.07 | 13148.23 |
+
+A800 80 GB PCIe · PyTorch 2.6.0+cu124 · Transformers 5.20.2 · RDKit
+2026.09.2 · SELFIES 2.2.0 · NumPy 1.26.4. The two training runs took
+11 min 8 s combined. The final evaluation took 281.16 s after lock.
+
+### Validation lock and attribution
+
+The A800 **regenerated** both banks from the pinned M6-1B EMA, using a
+larger decoding batch and the same FP16 hybrid, per-batch v2 features
+and α = .6. They are not byte replays of T4. B10 raw changed from 146
+to 147 and B16 with the legacy weights changed from 153 to 152.
+Oracle counts reproduced. Every comparison below uses only the new
+banks; we did not choose between reruns.
+
+[Selection](../scripts/m6_fusion.py) maximized exact rate + strict Morgan
+on the first 512 eligible validation rows. Ties favor more hits, then
+smaller d, then smaller b. The score was
+`.25 LM + 1 cosine + b consensus + d verifier`. Consensus counts
+duplicates and scores invalid comparisons zero. Verifier logits use
+within-prompt population SD with a .25 floor, clipped to ±3 after
+centering and scaling. If any usable candidate failed processing or
+exceeded 512 positions, the whole prompt reverted to d = 0 at unchanged b.
+
+For each width, the three control settings were b = 0, .10, .25.
+Each verifier crossed these with d = .025, .05, .10, .15. The SMILES
+comparison used the **same** b and d as the RDKit winner; its own
+grid optimum is diagnostic only. The complete 54 rows are in
+`metrics.json → val_512 → beam10/beam16 → grid`.
+
+| A800 · 512 prompts | b | d | Exact | Morgan | MACCS | RDK | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | — | — | 139 (27.15%) | 0.6452 | 0.8476 | 0.7328 | 1.9537 |
+| Greedy, no prior | — | — | 126 (24.61%) | 0.6287 | 0.8398 | 0.7231 | 2.0394 |
+| Prefix-8, M5 fixed | 0.1 | 0 | 154 (30.08%) | 0.6890 | 0.8743 | 0.7722 | 1.7220 |
+| Prefix-8, oracle | — | — | 252 (49.22%) | 0.7731 | 0.9244 | — | — |
+| B10 · Raw LM | — | — | 147 (28.71%) | 0.6718 | 0.8636 | 0.7580 | 1.7979 |
+| B10 · M5 fixed | 0.1 | 0 | 154 (30.08%) | 0.6882 | 0.8747 | 0.7725 | 1.7383 |
+| B10 · Three signals | 0.1 | 0 | 154 (30.08%) | 0.6882 | 0.8747 | 0.7725 | 1.7383 |
+| B10 · Matched SMILES | 0.1 | 0.025 | 156 (30.47%) | 0.6921 | 0.8750 | 0.7761 | 1.6921 |
+| B10 · SMILES grid best | 0.25 | 0.05 | 157 (30.66%) | 0.6950 | 0.8770 | 0.7801 | 1.6624 |
+| B10 · RDKit + SMILES | 0.1 | 0.025 | 157 (30.66%) | 0.6951 | 0.8763 | 0.7798 | 1.6797 |
+| B10 · Oracle | — | — | 257 (50.20%) | 0.7781 | 0.9275 | — | — |
+| B10 · Scorable oracle | — | — | 257 (50.20%) | 0.7776 | 0.9257 | — | — |
+| B16 · Raw LM | — | — | 146 (28.52%) | 0.6707 | 0.8627 | 0.7565 | 1.8025 |
+| B16 · M5 fixed | 0.1 | 0 | 152 (29.69%) | 0.6888 | 0.8765 | 0.7739 | 1.7312 |
+| B16 · Control (no MBR) | 0 | 0 | 153 (29.88%) | 0.6877 | 0.8760 | 0.7732 | 1.7373 |
+| B16 · Matched SMILES | 0.25 | 0.025 | 155 (30.27%) | 0.6982 | 0.8787 | 0.7817 | 1.6574 |
+| B16 · SMILES grid best | 0.1 | 0.025 | 157 (30.66%) | 0.6952 | 0.8780 | 0.7801 | 1.6494 |
+| B16 · RDKit + SMILES | 0.25 | 0.025 | 157 (30.66%) | 0.7006 | 0.8806 | 0.7829 | 1.6674 |
+| B16 · Oracle | — | — | 266 (51.95%) | 0.7924 | 0.9340 | — | — |
+| B16 · Scorable oracle | — | — | 266 (51.95%) | 0.7919 | 0.9322 | — | — |
+
+Admission required at least five additional hits, strictly higher
+exact rate + Morgan, and a Morgan decrease no larger than .002. The
+same thresholds applied to the width upgrade, together with a 1.6×
+time limit and an hour for projected inference.
+
+**Decision: B10, (.25, 1, .10, 0).** Both symbolic optima improved the
+objective and Morgan. Neither added the required five hits over its own
+control: B10 gained three (12 fixes, 9 losses); B16 gained four (13 fixes,
+9 losses). The B16 control actually switches off consensus. B16 took
+24.02 s vs 16.57 s for the retained control paths (1.45×; projected
+181 s for 3,864 prompts, excluding diagnostic arms and metric computation).
+Its 153 hits did not beat 154, so the time check did not affect selection.
+No verifier epoch, alternative weight or search width was selected on
+external results.
+
+The [evaluation](../scripts/eval_m6_2.py) wrote `weights.json` and
+`weights.lock.sha256` at 2026-12-30 10:14:39 UTC, before generating any test, probe or PCDes
+predictions. SHA-256:
+`034bdc6c608b2efbc72e95bab45b94716cda4047d15375500a1ee2a5ba6bdc6b`.
+The production selector is the control. Both prespecified contrasts
+still use b = .10 and d = .025 in every final panel.
+
+#### What did the verifiers learn?
+
+Cells are **exact hits / strict Morgan** on the natural 512-prompt banks.
+Only the verifier's text changed; the generator and cosine still had the
+original description. “V only” removes all three original scores. Its
+ties, including abstentions, follow beam order.
+
+| Bank · arm | Normal | Shuffled | No text | Normal V only | Shuffled V only | No text V only | Abstentions¹ |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| B10 · Matched SMILES | 156 / 0.6921 | 149 / 0.6884 | 146 / 0.6794 | 30 / 0.5397 | 22 / 0.5292 | 13 / 0.4753 | 6 / 2 / 1 |
+| B10 · RDKit + SMILES | 157 / 0.6951 | 155 / 0.6943 | 146 / 0.6774 | 36 / 0.5553 | 18 / 0.5304 | 15 / 0.4921 | 6 / 2 / 1 |
+| B16 · Matched SMILES | 155 / 0.6982 | 149 / 0.6949 | 146 / 0.6838 | 18 / 0.5064 | 14 / 0.4968 | 6 / 0.4370 | 9 / 2 / 1 |
+| B16 · RDKit + SMILES | 157 / 0.7006 | 155 / 0.6987 | 148 / 0.6837 | 26 / 0.5244 | 12 / 0.5072 | 7 / 0.4572 | 9 / 2 / 1 |
+
+¹ Normal / shuffled / empty prompt. The shuffled prompts follow a
+fixed permutation with no fixed row; the candidate-only test removes
+content WordPieces. Some long candidates fit after the change. These
+are stress tests, not a causal estimate. On B10, the symbolic logit alone
+selected only 36 exact graphs despite 257 being available. Shuffling
+halved that count, but the fused selector lost only two hits. The model
+appears sensitive to the text, yet the original ranking signals do most
+of the work. This does not rule out synthetic-negative shortcuts.
+
+For the symbolic arm, mask whole field spans without shifting the other
+positions, or drop one fusion term at fixed weights. The composition
+mask covers formula, element counts and chain; stereo covers counts and
+indexed sites/bonds. “No V” is not a reoptimized control.
+
+| Bank | Composition | Stereo | Tags | No LM | No cosine | No MBR | No V |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| B10 | 150 / 0.6934 | 153 / 0.6836 | 158 / 0.6916 | 86 / 0.6373 | 149 / 0.6804 | 157 / 0.6899 | 154 / 0.6882 |
+| B16 | 150 / 0.6970 | 153 / 0.6902 | 156 / 0.6979 | 91 / 0.6557 | 151 / 0.6847 | 156 / 0.6927 | 150 / 0.6916 |
+
+Removing composition cost seven hits at either width, and hiding stereo
+cost four. Masking tags did not consistently hurt. These perturbations
+change the input distribution. They are not matched retraining and do
+not by themselves demonstrate a descriptor benefit.
+
+#### Error attribution
+
+Classify once, in order: invalid, exact isomeric, same graph after
+stereo removal, same formula but different connectivity, or formula
+mismatch. The C flags are prediction minus reference within formula
+mismatches, not extra classes or necessarily pure homolog errors.
+
+| Bank · arm | Invalid | Exact | Stereo only | Connectivity | Formula | C−2/−1/+1/+2 | Fixed / lost vs raw |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| B10 · Raw LM | 0 | 147 | 38 | 54 | 273 | 28 / 40 / 31 / 16 | — |
+| B10 · Three signals | 0 | 154 | 41 | 56 | 261 | 21 / 35 / 24 / 17 | 12 / 5 |
+| B10 · Matched SMILES | 0 | 156 | 42 | 53 | 261 | 22 / 35 / 24 / 18 | 15 / 6 |
+| B10 · RDKit + SMILES | 0 | 157 | 37 | 57 | 261 | 22 / 36 / 27 / 20 | 19 / 9 |
+| B16 · Raw LM | 0 | 146 | 38 | 54 | 274 | 28 / 40 / 29 / 16 | — |
+| B16 · Control (no MBR) | 0 | 153 | 41 | 55 | 263 | 23 / 36 / 24 / 19 | 13 / 6 |
+| B16 · Matched SMILES | 0 | 155 | 44 | 55 | 258 | 22 / 39 / 21 / 20 | 18 / 9 |
+| B16 · RDKit + SMILES | 0 | 157 | 40 | 53 | 262 | 26 / 41 / 24 / 20 | 19 / 8 |
+| Test · Raw LM | 0 | 837 | 214 | 364 | 1858 | 148 / 282 / 246 / 125 | — |
+| Test · Three signals | 0 | 882 | 220 | 386 | 1785 | 132 / 286 / 264 / 125 | 85 / 40 |
+| Test · Matched SMILES | 0 | 888 | 218 | 393 | 1774 | 136 / 295 / 243 / 125 | 103 / 52 |
+| Test · RDKit + SMILES | 0 | 911 | 205 | 398 | 1759 | 133 / 284 / 251 / 133 | 136 / 62 |
+
+Test rows here use the 3,273 length-eligible prompts.
+On B10 validation, formula mismatches remained **261** in all three
+rerankers. The symbolic arm reduced the stereo-only count from 41 to 37
+relative to control. Those are marginal counts, not a transition matrix.
+
+
+### One locked ChEBI evaluation
+
+The same B10 predictions serve both denominators. The full benchmark
+adds **27 blank outputs** for one failed SELFIES conversion and 26
+overlength targets. Test was previously seen (`test_previously_seen: true`); these are not blind-test results. All M6 rows below come from
+the single A800 evaluation of the same M6-1B generator. No earlier
+test bank was used to choose coefficients.
+
+Strict exact is canonical isomeric SMILES equality. Fingerprints use
+zero for invalid outputs. Morgan is nonchiral, radius 2, 2,048 bits.
+Uniqueness is over valid predictions; novelty is over distinct valid
+outputs against ¹ ChEBI train_no_leak and ² that set plus all clean
+PubChemSTM structures. BLEU is unsmoothed character corpus BLEU.
+Levenshtein includes blank outputs. FCD uses fcd_torch 1.0.7, valid
+outputs vs all references; there is no oracle FCD.
+
+**Length eligible · 3,273**
+
+| Method | Exact | Valid | Unique | Novel¹ | Novel² | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | 791 (24.17%) | 100.00% | 98.14% | 77.09% | 75.75% | 0.8516 | 0.7919 | 19.1063 | 0.8442 | 0.7186 | 0.6221 | 0.6657 |
+| Raw LM | 837 (25.57%) | 100.00% | 97.34% | 72.72% | 71.28% | 0.8719 | 0.8198 | 16.9511 | 0.8636 | 0.7471 | 0.6587 | 0.4907 |
+| Three signals | 882 (26.95%) | 100.00% | 97.65% | 73.72% | 72.47% | 0.8896 | 0.8390 | 15.8656 | 0.8754 | 0.7619 | 0.6738 | 0.4384 |
+| Matched SMILES | 888 (27.13%) | 100.00% | 97.65% | 73.40% | 72.09% | 0.8925 | 0.8421 | 15.8570 | 0.8765 | 0.7636 | 0.6758 | 0.4168 |
+| RDKit + SMILES | 911 (27.83%) | 100.00% | 97.95% | 74.39% | 72.93% | 0.8920 | 0.8425 | 15.7363 | 0.8778 | 0.7668 | 0.6787 | 0.4086 |
+
+**All RDKit references · 3,300**
+
+| Method | Exact | Valid | Unique | Novel¹ | Novel² | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | 791 (23.97%) | 99.18% | 98.14% | 77.09% | 75.75% | 0.7913 | 0.7358 | 23.8079 | 0.8373 | 0.7127 | 0.6170 | 0.6792 |
+| Raw LM | 837 (25.36%) | 99.18% | 97.34% | 72.72% | 71.28% | 0.8105 | 0.7620 | 21.6703 | 0.8565 | 0.7410 | 0.6533 | 0.5079 |
+| Three signals | 882 (26.73%) | 99.18% | 97.65% | 73.72% | 72.47% | 0.8280 | 0.7810 | 20.5936 | 0.8682 | 0.7557 | 0.6683 | 0.4574 |
+| Matched SMILES | 888 (26.91%) | 99.18% | 97.65% | 73.40% | 72.09% | 0.8309 | 0.7840 | 20.5852 | 0.8693 | 0.7573 | 0.6703 | 0.4360 |
+| RDKit + SMILES | 911 (27.61%) | 99.18% | 97.95% | 74.39% | 72.93% | 0.8304 | 0.7843 | 20.4655 | 0.8706 | 0.7605 | 0.6732 | 0.4286 |
+
+The [earlier paired tables](#paired-generation-results) give the M4-B
+and M5-2 baselines. On 3,273 prompts, exact hits progressed from
+504 (M4-B v1) or 526 (v2 rescoring) to 809 (M5-2), then **882**
+(M6-1B control). These historical changes are not isolated verifier
+effects. Within the current bank, the symbolic arm recovered **911**,
+29 more than control and 23 more than matched SMILES. It fixed 136 raw
+errors but lost 62 raw hits. Of 1,573 prompts with the answer available,
+662 still went unselected. Neither verifier reached 30%.
+
+The two verifiers shared 73 abstentions (72 overflows, one with no
+scorable candidate). The B10 bank took 108.44 s; verifying 29,664
+distinct prompt–candidate pairs took 9.01 s for SMILES and 12.66 s
+for RDKit, excluding shared descriptor processing and outcome metrics.
+
+### Eight original hand-written descriptions
+
+The same prompts and canonical targets as [M5-2](#m5-2-probe-comparison).
+These examples are not guaranteed absent from training. M3 Flow ×8
+matched **0/8**, M4-B **3/8**, M5-2 **2/8**. The M6-1B control and both
+M6-2 comparisons recovered the **same four of eight**, all the answers
+the beam contained.
+
+Each structure is shown as formula / chain length / zero-based CIP
+sites. “Exact” includes stereochemistry. The chain is the diameter in
+carbon vertices outside rings and aromatic systems, not total carbons.
+The bank columns check exact presence before and after re-encoding
+eligibility.
+
+| Target | In bank / scorable | Target formula / chain / sites | Three signals | SMILES | RDKit + SMILES | RDKit Morgan |
+|:--|--:|--:|--:|--:|--:|--:|
+| Fluorobenzene | yes / yes | C6H5F / 0 / — | **exact** | **exact** | **exact** | 1.0000 |
+| 3-Fluoropyridine | yes / yes | C5H4FN / 0 / — | **exact** | **exact** | **exact** | 1.0000 |
+| Aspirin | yes / yes | C9H8O4 / 2 / — | **exact** | **exact** | **exact** | 1.0000 |
+| L-serine | no / no | C3H7NO3 / 3 / 1:S | C4H9NO3 / 4 / 1:R | C4H9NO3 / 4 / 1:R | C5H11NO3 / 3 / 1:S | 0.2593 |
+| Beta-lactam | no / no | C3H5NO / 0 / — | C4H7NO / 0 / — | C4H7NO / 0 / — | C4H7NO / 0 / — | 0.6250 |
+| Methyl beta-D-glucoside | yes / yes | C7H14O6 / 1 / 2:R, 4:R, 7:S, 9:S, 11:R | **exact** | **exact** | **exact** | 1.0000 |
+| Caffeine | no / no | C8H10N4O2 / 1 / — | C8H14N4O2 / 1 / — | C8H14N4O2 / 1 / — | C8H14N4O2 / 1 / — | 0.1739 |
+| Palmitic acid | no / no | C16H32O2 / 16 / — | C19H38O / 19 / — | C19H38O / 19 / — | C18H38 / 18 / — | 0.4706 |
+
+<details><summary>Canonical probe predictions from the locked bank</summary>
+
+| Probe | Three signals | SMILES only | RDKit + SMILES |
+|:--|--:|--:|--:|
+| Fluorobenzene | `Fc1ccccc1` | `Fc1ccccc1` | `Fc1ccccc1` |
+| 3-Fluoropyridine | `Fc1cccnc1` | `Fc1cccnc1` | `Fc1cccnc1` |
+| Aspirin | `CC(=O)Oc1ccccc1C(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` | `CC(=O)Oc1ccccc1C(=O)O` |
+| L-serine | `N[C@@H](CO)CC(=O)O` | `N[C@@H](CO)CC(=O)O` | `C[C@@H](CO)NC(=O)CO` |
+| Beta-lactam | `O=C1CCCN1` | `O=C1CCCN1` | `O=C1CCCN1` |
+| Methyl beta-D-glucoside | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` | `CO[C@@H]1O[C@H](CO)[C@@H](O)[C@H](O)[C@H]1O` |
+| Caffeine | `CNC(=O)c1c(N(C)C)[nH]c(=O)n1C` | `CNC(=O)c1c(N(C)C)[nH]c(=O)n1C` | `CNC(=O)c1c(N(C)C)[nH]c(=O)n1C` |
+| Palmitic acid | `CCCCCCCCCCCCCCCCCCC=O` | `CCCCCCCCCCCCCCCCCCC=O` | `CCCCCCCCCCCCCCCCCC` |
+
+</details>
+
+All five assigned sites matched in methyl β-D-glucoside. For L-serine,
+the symbolic prediction has an S label but on the wrong graph; this is
+not a stereo correction. The other misses were a five-membered ring
+instead of a four-membered β-lactam, four extra hydrogens for caffeine,
+and a C18 alkane instead of C16 palmitic acid. The control predicted a
+C19 aldehyde for the acid. A reranker alone cannot fix any of these four
+when restricted to this bank.
+
+### PCDes · locked external transfer
+
+The original M5-2 index manifest (`90405475…`) and both source digests
+matched. No text edits, fine-tuning, checkpoint selection, or weight
+search used PCDes. We decoded each of the 583 selected paragraphs
+once per decoding rule and sliced the same outcomes to 570, excluding
+the 13 entries previously exposed to the Stage-1 unpaired corpus.
+These nested sets are not independent. Disjointness concerns specified
+identity sets, not all scientific pretraining or unrecorded historical
+mutations. Prior aggregate PCDes results were known.
+
+**Paired-disjoint · 583**
+
+| Method | Exact | Valid | Unique | Novel¹ | Novel² | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | 17 (2.92%) | 100.00% | 94.00% | 91.06% | 83.58% | 0.4814 | 0.3540 | 43.6192 | 0.5916 | 0.4300 | 0.2886 | 5.3894 |
+| Raw LM | 21 (3.60%) | 100.00% | 93.65% | 88.28% | 75.09% | 0.4774 | 0.3662 | 38.4048 | 0.6224 | 0.4672 | 0.3338 | 4.9171 |
+| Three signals | 22 (3.77%) | 100.00% | 94.00% | 90.15% | 80.29% | 0.5116 | 0.3881 | 38.7959 | 0.6308 | 0.4754 | 0.3336 | 4.7210 |
+| Matched SMILES | 20 (3.43%) | 100.00% | 94.17% | 90.35% | 80.33% | 0.5165 | 0.3907 | 39.0823 | 0.6290 | 0.4716 | 0.3287 | 4.7162 |
+| RDKit + SMILES | 22 (3.77%) | 100.00% | 94.00% | 90.88% | 81.39% | 0.5081 | 0.3852 | 39.2899 | 0.6294 | 0.4715 | 0.3286 | 4.7205 |
+
+**All-disjoint · 570**
+
+| Method | Exact | Valid | Unique | Novel¹ | Novel² | BLEU-2 | BLEU-4 | Edit ↓ | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | 17 (2.98%) | 100.00% | 93.86% | 90.84% | 83.18% | 0.4783 | 0.3505 | 43.4754 | 0.5907 | 0.4279 | 0.2891 | 5.4757 |
+| Raw LM | 20 (3.51%) | 100.00% | 93.51% | 87.99% | 74.67% | 0.4739 | 0.3618 | 38.2316 | 0.6209 | 0.4651 | 0.3328 | 5.0085 |
+| Three signals | 21 (3.68%) | 100.00% | 93.86% | 89.91% | 80.00% | 0.5101 | 0.3852 | 38.5912 | 0.6293 | 0.4736 | 0.3326 | 4.8216 |
+| Matched SMILES | 19 (3.33%) | 100.00% | 94.04% | 90.11% | 80.04% | 0.5135 | 0.3867 | 38.9000 | 0.6272 | 0.4695 | 0.3277 | 4.8052 |
+| RDKit + SMILES | 21 (3.68%) | 100.00% | 93.86% | 90.65% | 81.12% | 0.5058 | 0.3815 | 39.0807 | 0.6275 | 0.4689 | 0.3276 | 4.8261 |
+
+M4-B recovered **3** and M5-2 **10** on each subset. M6-1B reached
+**22/583** and **21/570**. The RDKit arm recovered exactly the same
+rows as the control and reduced mean Morgan by about .005. Matched
+SMILES missed two of those rows. The improvement over M5-2 therefore
+does not demonstrate a verifier gain on PCDes.
+
+Median description length was 93 / 92 WordPieces (583 / 570); the
+maximum was 437. Both sets contained 17 repeated descriptions beyond
+their first occurrence. The 222-token cap truncated 22 descriptions
+(3.77% / 3.86%), dropping 1,146 tokens. Each method recovered one of
+those 22. On 583 prompts both verifiers abstained eight times: seven
+overflows and one prompt without a scorable candidate.
+
+#### Coverage and retrieval
+
+Oracle exact asks whether *any* draw matched. Fingerprint columns use
+independent maxima. The scorable oracle excludes candidates that
+failed re-encoding, not those skipped by whole-prompt verifier fallback.
+
+| Pool | Exact | Morgan | MACCS | Scorable exact | Scorable Morgan | Scorable MACCS |
+|:--|--:|--:|--:|--:|--:|--:|
+| 3273 | 1573 (48.06%) | 0.7747 | 0.9266 | 1573 (48.06%) | 0.7745 | 0.9262 |
+| 3300 | 1573 (47.67%) | 0.7684 | 0.9190 | 1573 (47.67%) | 0.7682 | 0.9186 |
+| 583 | 55 (9.43%) | 0.4443 | 0.7219 | 55 (9.43%) | 0.4433 | 0.7201 |
+| 570 | 54 (9.47%) | 0.4448 | 0.7212 | 54 (9.47%) | 0.4437 | 0.7193 |
+
+Frozen v2 paired-row retrieval, percentages. Stable source-order ties,
+one paired target even with repeated captions. The 570-way similarity
+matrix was ranked independently. Only eligible references enter the
+ChEBI retrieval pool.
+
+| Pool | T→M R@1 / 5 / 10 | M→T R@1 / 5 / 10 |
+|:--|--:|--:|
+| 3273 | 63.95 / 90.93 / 95.33 | 64.89 / 91.38 / 95.20 |
+| 583 | 26.42 / 49.91 / 60.72 | 29.85 / 51.80 / 61.58 |
+| 570 | 26.84 / 50.00 / 60.88 | 30.00 / 51.93 / 61.75 |
+
+#### Literature compatibility panel
+
+InChI identity over **all** rows and radius-2 sparse count Morgan
+similarity over **valid pairs only**. These complement rather than
+replace the strict metrics. Historical aggregate-only rows are not
+retroactively converted.
+
+| Method | InChI / 3,273 | Count M | InChI / 3,300 | Count M | InChI / 583 | Count M | InChI / 570 | Count M |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| Greedy | 796 (24.32%) | 0.6479 | 796 (24.12%) | 0.6479 | 17 (2.92%) | 0.3052 | 17 (2.98%) | 0.3057 |
+| Raw LM | 843 (25.76%) | 0.6822 | 843 (25.55%) | 0.6822 | 21 (3.60%) | 0.3477 | 20 (3.51%) | 0.3470 |
+| Three signals | 890 (27.19%) | 0.6980 | 890 (26.97%) | 0.6980 | 22 (3.77%) | 0.3500 | 21 (3.68%) | 0.3494 |
+| Matched SMILES | 896 (27.38%) | 0.6998 | 896 (27.15%) | 0.6998 | 20 (3.43%) | 0.3431 | 19 (3.33%) | 0.3422 |
+| RDKit + SMILES | 919 (28.08%) | 0.7023 | 919 (27.85%) | 0.7023 | 22 (3.77%) | 0.3449 | 21 (3.68%) | 0.3439 |
+
+#### Paired uncertainty
+
+Each row contrasts the RDKit arm against the named baseline **on the
+same bank**. Wins and losses are discordant exact matches. For each
+contrast, 10,000 paired percentile bootstrap samples (seed 42) resample
+normalized description clusters and retain all their rows. Exact
+differences are percentage points; Morgan differences are raw similarity
+units. The two-sided exact McNemar test assumes independent rows; the
+last column excludes all repeated-caption clusters. These are nominal
+intervals and p-values, not adjusted for multiple comparisons or
+training-seed variability. Historical aggregate deltas are unpaired.
+
+| Scope · RDKit minus | Wins | Losses | Δ exact pp [95% CI] | Δ Morgan [95% CI] | p (rows) | p (singletons) |
+|:--|--:|--:|--:|--:|--:|--:|
+| 3273 · Three signals | 70 | 41 | 0.886 [0.275, 1.497] | 0.004904 [0.001865, 0.008066] | 0.007585 | 0.007585 |
+| 3273 · Matched SMILES | 68 | 45 | 0.703 [0.061, 1.344] | 0.002926 [-0.000009, 0.005910] | 0.03802 | 0.03802 |
+| 3300 · Three signals | 70 | 41 | 0.879 [0.273, 1.515] | 0.004864 [0.001766, 0.007912] | 0.007585 | 0.007585 |
+| 3300 · Matched SMILES | 68 | 45 | 0.697 [0.061, 1.333] | 0.002902 [-0.000078, 0.005798] | 0.03802 | 0.03802 |
+| 583 · Three signals | 0 | 0 | 0.000 [0.000, 0.000] | -0.004951 [-0.012496, 0.002428] | 1.000 | 1.000 |
+| 583 · Matched SMILES | 2 | 0 | 0.343 [0.000, 0.864] | -0.000059 [-0.007196, 0.007224] | 0.5000 | 0.5000 |
+| 570 · Three signals | 0 | 0 | 0.000 [0.000, 0.000] | -0.005069 [-0.012747, 0.002313] | 1.000 | 1.000 |
+| 570 · Matched SMILES | 2 | 0 | 0.351 [0.000, 0.887] | -0.000111 [-0.007309, 0.007342] | 0.5000 | 0.5000 |
+
+On eligible ChEBI, the exact contrast with matched SMILES was
+**+0.70 pp** (68 fixes, 45 regressions). Its nominal p = .038 would not
+pass a two-contrast Bonferroni threshold of .025, and the corresponding
+Morgan interval includes zero. Against control, the exact and Morgan
+intervals both exclude zero. This supports a ranking gain on this trace,
+not a universal descriptor advantage. It does not change the production
+choice.
+
+### Verification and recovery
+
+The implementation under evaluation is `f05076b`. Windows and the A800
+host each passed **180 CPU tests**, including offline training, interrupted
+resume, label permutation, prompt abstention, stale-lock rejection and
+one-use final evaluation. The initial worker queue exhausted file
+descriptors while passing unused tensors. We removed those tensors from
+worker jobs and raised the file limit. The 40-worker rebuild finished
+in 98.5 s. The [five-file backup](../README.md#reproduce-m6)
+contains only inference exports and reports, not training state or
+datasets. On the intact A800 workspace, resume training from
+`latest.pt` if interrupted. A completed final evaluation refuses to
+run again.
+
+| Local backup file | Verified SHA-256 (A800 and Windows) |
+|:--|:--|
+| `verifier_neuro_best.pt` | `e1095fd7294fd026625cb82d7f0c717350ab584e8242924d7ded090ad796d012` |
+| `verifier_smiles_best.pt` | `c9cdaf16e7f2862d30511b61c07b60e63643db05d10d2ece7ff42686e96ac8da` |
+| `weights.json` | `034bdc6c608b2efbc72e95bab45b94716cda4047d15375500a1ee2a5ba6bdc6b` |
+| `metrics.json` | `64b5d4e772868a40df85e0b92e500c2f39525d58d799444b8848742227a342f5` |
+| `pcdes_zeroshot.json` | `f40d8376f24dc414a223d8e38f1e481e1a25565bea6df29e9875965c31449f79` |
+
+## Earlier results · M0–M5-2
+
 The prespecified M5-2 rule recovered **809/3,273 (24.72%)** ChEBI-20
 references, up from 526/3,273 with M4-B and the same v2 scorer. Greedy
 decoding alone recovered 725. Reranking the first eight of ten beams
