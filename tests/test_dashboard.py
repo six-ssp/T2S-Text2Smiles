@@ -1,6 +1,7 @@
 """Dashboard checks: synthetic logs, local-only artifacts and loopback HTTP."""
 
 from http.client import HTTPConnection
+import hashlib
 import json
 import os
 import subprocess
@@ -35,6 +36,42 @@ __CHECKPOINTS__
     assert snap["run"]["progress"]["batch"] == 1
     assert snap["run"]["summary"]["m2t_r@5"] == .4
     assert not (tmp_path / "live_colab.json.tmp").exists()
+
+
+def test_a800_snapshot_host_isolation_and_verifier_progress(tmp_path, monkeypatch):
+    colab = tmp_path / "live_colab.json"
+    colab.write_text('{"gpu":{"name":"Tesla T4"}}')
+    os.utime(colab, (time.time()+60, time.time()+60))
+    log = """__GPU__
+NVIDIA A800 80GB PCIe, 97, 9032, 81920, 59, 206
+__TMUX__
+m62_train: 1 windows
+__LOGS__
+__ACTIVE__
+/root/autodl-tmp/t2s_work/logs/m62_train.log
+__ROWS__
+{"arm":"smiles_only","epoch":3,"loss":1.5}
+{"arm":"neuro_symbolic","epoch":1,"batch":100,"steps":768,"loss":1.3}
+__TAIL__
+{"arm":"neuro_symbolic","epoch":1,"batch":100,"steps":768,"loss":1.3}
+__CHECKPOINTS__
+"""
+    def command(cmd, **kwargs):
+        assert cmd[-2] == "a800" and "flock" not in cmd
+        assert "/root/autodl-tmp/t2s_work" in cmd[-1] and "/content" not in cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, stdout=log)
+
+    monkeypatch.setattr(dash.subprocess, "run", command)
+    t = dash.Telemetry(tmp_path, write_snapshot=True, remote_host="a800")
+    t.refresh()
+    status = t.snapshot()["colab"]
+    assert status["host"] == "a800" and status["online"]
+    assert status["last_ok_data"]["gpu"]["memory_total_mib"] == 81920
+    run = status["last_ok_data"]["run"]
+    assert run["running"] and run["phase"] == "neuro_symbolic"
+    assert run["progress"]["total_batches"] == 768 and len(run["history"]) == 1
+    assert run["latest"]["phase"] == "smiles_only" and run["latest"]["epoch"] == 3
+    assert (tmp_path / "live_a800.json").is_file() and "Tesla T4" in colab.read_text()
 
 
 def test_two_phase_progress():
@@ -207,6 +244,62 @@ def test_hybrid_v2_benchmark_scopes(tmp_path):
     benchmark.update(best_sha256="abc", metrics_sha256="wrong-report")
     external.write_text(json.dumps(benchmark))
     assert not load()["pcdes"] and "metrics mismatch" in dash.load_artifacts(tmp_path)["errors"][0]
+
+
+def test_m6_archived_hybrid_is_validation_only(tmp_path):
+    path = tmp_path / "m6_1/metrics.json"
+    path.parent.mkdir()
+    def bank(n):
+        return {key: dict(count=512, exact_count=v, exact_match=v/512)
+                for key, v in (("raw", n-5), ("weighted", n), ("oracle", n+100))}
+
+    report = dict(complete=True, validation_only=True, prior_lineage="m5_v2",
+                  hybrid=dict(best_epoch=30, history=[dict(phase="deep", epoch=30, val_exact_256=.1)]),
+                  val_512=dict(banks=dict(prefix8=bank(150), beam10=bank(154), beam16=bank(153))))
+    path.write_text(json.dumps(report))
+    run = dash.load_artifacts(tmp_path)["runs"]["m6_1"]
+    assert run["scope"] == "val_512" and run["complete"] and run["best_epoch"] == 30
+    assert run["summary"]["exact_match"] == 154/512 and run["latest"]["exact_match"] == .1
+    assert run["banks"]["beam16"]["oracle"]["exact_count"] == 253
+    assert not run.get("chebi") and not run.get("pcdes")
+
+
+def test_m62_keeps_production_and_matched_controls_separate(tmp_path):
+    folder = tmp_path / "m6_2"
+    folder.mkdir()
+    weights = folder / "weights.json"
+    weights.write_text('{"width":10,"arm":"control"}')
+    seal = hashlib.sha256(weights.read_bytes()).hexdigest()
+    arms = ("greedy", "raw", "control", "smiles_only", "neuro_symbolic", "oracle")
+
+    def rows(n):
+        return {arm: dict(count=n, exact_count=i, exact_match=i/n) for i, arm in enumerate(arms)}
+
+    training = {arm: dict(history=[dict(epoch=1, loss=i)]) for i, arm in enumerate(arms[3:5])}
+    report = dict(weights_sha256=seal, complete=True, production=dict(arm="control", width=10, b=.1, d=0),
+                  training=training, val_512=dict(beam10=rows(512), beam16=rows(512)),
+                  test_len256=rows(3273), test_rdkit=rows(3300))
+    (folder / "metrics.json").write_text(json.dumps(report))
+    data = dash.load_artifacts(tmp_path)["runs"]["m6_2"]
+    assert not data["complete"] and not data["pcdes"]
+    assert data["summary"]["exact_match"] == 2/3273 and data["scope"] == "test_len256"
+    assert data["chebi"]["test_rdkit"]["smiles_only"]["exact_match"] == 3/3300
+    assert data["banks"]["beam16"]["neuro_symbolic"]["exact_match"] == 4/512
+    assert data["latest"]["smiles_only_loss"] == 0 and data["latest"]["neuro_symbolic_loss"] == 1
+    external = folder / "pcdes_zeroshot.json"
+    pcdes = dict(weights_sha256=seal, complete=True, paired_disjoint=dict(generation=rows(583)),
+                 all_disjoint=dict(generation=rows(570)))
+    external.write_text(json.dumps(pcdes))
+    data = dash.load_artifacts(tmp_path)["runs"]["m6_2"]
+    assert data["complete"] and data["summary"]["exact_match"] == 2/3273
+    assert data["pcdes"]["all_disjoint"]["generation"]["neuro_symbolic"]["exact_match"] == 4/570
+    assert data["pcdes"]["paired_disjoint"]["generation"]["oracle"]["exact_match"] == 5/583
+    pcdes["weights_sha256"] = "different-lock"
+    external.write_text(json.dumps(pcdes))
+    stale = dash.load_artifacts(tmp_path)
+    assert not stale["runs"]["m6_2"]["pcdes"] and "weights mismatch" in stale["errors"][0]
+    weights.write_text("{}")
+    assert "m6_2" not in dash.load_artifacts(tmp_path)["runs"]
 
 
 def test_artifacts(tmp_path):
@@ -391,6 +484,8 @@ def test_offline_http(tmp_path, monkeypatch):
                           "M5-2 · Hybrid v2 混合解码", "混合预训练", "ChEBI-20 微调",
                           "ChEBI-20 · Beam=10 三信号加权", "PCDes · 外部零样本生成",
                           "PCDes · 外部零样本检索", "PCDes · 再排除无标签预训练集",
+                          "M6-1B · Hybrid v3 验证", "M6-2 · 验证器对照", "仅 SMILES 对照",
+                          "RDKit 神经符号", "ChEBI-20 · 锁定测试", "PCDes · 零样本迁移", "A800 已连接",
                           "C 盘剩余", "E 盘剩余", "Colab 已连接", "重连中",
                           "Colab SSH 被训练监控占用 (HTTP 429)，已保留本地与缓存数据"):
                 assert label in html

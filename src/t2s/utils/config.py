@@ -30,6 +30,17 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def enable_tf32(device: torch.device | str) -> bool:
+    """Explicit opt-in for new runs only; never change historical precision on import."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    enabled = torch.cuda.get_device_capability(dev)[0] >= 8
+    torch.backends.cuda.matmul.allow_tf32 = enabled
+    torch.backends.cudnn.allow_tf32 = enabled
+    return enabled
+
+
 def resolve_amp_dtype(requested: str = "fp16", device: torch.device | str | None = None) -> Tuple[torch.dtype, bool]:
     """Resolve safe AMP dtype and whether GradScaler should be enabled.
 

@@ -130,18 +130,23 @@ def m5_comparison(report):
     )
 
 
+def section(data, *path):
+    for key in path:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def scores(data, *path):
+    row = section(data, *path)
+    out = metrics(row)
+    for key in ("count", "exact_count"):
+        if number(row.get(key)) is not None:
+            out[key] = number(row[key])
+    return out
+
+
 def hybrid_comparison(run, report, external):
     """Keep the ChEBI headline separate from both PCDes populations and val_256."""
-    def scores(data, *path):
-        for key in path:
-            data = data.get(key)
-            if not isinstance(data, dict):
-                return {}
-        out = metrics(data)
-        for key in ("count", "exact_count"):
-            if number(data.get(key)) is not None:
-                out[key] = number(data[key])
-        return out
 
     def populated(rows):
         return all("exact_match" in row for row in rows.values())
@@ -180,6 +185,63 @@ def hybrid_comparison(run, report, external):
     run["complete"] = all(populated(rows) for rows in chebi.values())
 
 
+def m61_validation(run, report):
+    """The sealed T4 archive contains no ChEBI test or PCDes generation."""
+    run.update(complete=False, summary={}, scope=None)
+    if not report.get("validation_only") or report.get("prior_lineage") != "m5_v2":
+        return
+    run["banks"] = {
+        name: {arm: scores(report, "val_512", "banks", name, arm)
+               for arm in ("raw", "weighted", "oracle")}
+        for name in ("prefix8", "beam10", "beam16")
+    }
+    headline = run["banks"]["beam10"]["weighted"]
+    if headline.get("count") == 512 and "exact_match" in headline:
+        run.update(scope="val_512", summary=dict(headline, loss=run["latest"].get("loss")),
+                   complete=bool(report.get("complete")))
+
+
+def m62_comparison(run, report, external):
+    """The headline must follow the validation lock, even if an ablation wins on test."""
+    arms = ("greedy", "raw", "control", "smiles_only", "neuro_symbolic", "oracle")
+    selected = section(report, "production")
+    run.update(complete=False, summary={}, scope=None, pcdes={}, verifier=True)
+    if selected.get("arm") not in ("control", "neuro_symbolic") or selected.get("width") not in (10, 16):
+        return
+    run["production"] = {key: selected.get(key) for key in ("arm", "width", "b", "d")}
+    run["banks"] = {width: {arm: scores(report, "val_512", width, arm) for arm in arms}
+                    for width in ("beam10", "beam16")}
+    # Two independent training jobs; compare like epochs rather than connecting runs.
+    points = {}
+    for arm in ("smiles_only", "neuro_symbolic"):
+        history = section(report, "training", arm).get("history")
+        for row in history if isinstance(history, list) else []:
+            if isinstance(row, dict) and isinstance(row.get("epoch"), int):
+                point = points.setdefault(row["epoch"], {"epoch": row["epoch"]})
+                for metric in ("loss", "peak_vram_mb", "pairs_per_second"):
+                    point[f"{arm}_{metric}"] = number(row.get(metric))
+    run["history"] = [points[k] for k in sorted(points)]
+    run["latest"] = run["history"][-1] if points else {}
+
+    def valid(rows, count):
+        return all(row.get("count") == count and "exact_match" in row for row in rows.values())
+
+    run["chebi"] = {}
+    for split, count in (("test_len256", 3273), ("test_rdkit", 3300)):
+        rows = {arm: scores(report, split, arm) for arm in arms}
+        if not valid(rows, count):
+            return
+        run["chebi"][split] = rows
+    run.update(scope="test_len256", summary=run["chebi"]["test_len256"][selected["arm"]])
+    pcdes = {}
+    for split, count in (("paired_disjoint", 583), ("all_disjoint", 570)):
+        rows = {arm: scores(external, split, "generation", arm) for arm in arms}
+        if not valid(rows, count):
+            return
+        pcdes[split] = dict(count=count, generation=rows)
+    run.update(pcdes=pcdes, complete=bool(report.get("complete") and external.get("complete")))
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -207,9 +269,10 @@ def load_artifacts(root):
         report = read(path, digest)
         if report is None:
             continue
-        rows = report.get("history", report.get("epoch_history", []))
+        training = section(report, "hybrid") if name == "m6_1" else report
+        rows = training.get("history", training.get("epoch_history", []))
         history = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-        run = summarize(report, history)
+        run = summarize(training, history)
         run["complete"] = not ("bests" in report and "best_sha256" not in report)
         if name == "m5_align":
             comparison = run["m5"] = m5_comparison(report)
@@ -232,6 +295,20 @@ def load_artifacts(root):
                 errors.append("m5_hybrid/pcdes_zeroshot.json: metrics mismatch")
                 pcdes = None
             hybrid_comparison(run, report, pcdes)
+        elif name == "m6_1":
+            m61_validation(run, report)
+        elif name == "m6_2":
+            pcdes = read(path.with_name("pcdes_zeroshot.json"))
+            locked = report.get("weights_sha256")
+            weights = path.with_name("weights.json")
+            digest = hashlib.sha256()
+            if weights.exists() and (not read(weights, digest) or digest.hexdigest() != locked):
+                errors.append("m6_2/metrics.json: weights mismatch")
+                continue
+            if pcdes and (not locked or pcdes.get("weights_sha256") != locked):
+                errors.append("m6_2/pcdes_zeroshot.json: weights mismatch")
+                pcdes = None
+            m62_comparison(run, report, pcdes)
         runs[name] = run
     # pull_artifacts.sh places the v1 diagnostic beside v2, not in the v1 folder.
     if diag and "m1" in runs:
@@ -259,9 +336,17 @@ def parse_log(lines, phase=None):
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
                 continue
+            if row.get("arm") in ("smiles_only", "neuro_symbolic"):
+                row.setdefault("phase", row["arm"])
             if row.get("phase") and row["phase"] != phase:
                 phase, planned, progress = row["phase"], None, None
             planned = row.get("planned_epochs", planned)
+            if row.get("arm") and "batch" in row and number(row.get("steps")):
+                progress = dict(row, total_batches=row["steps"])
+                continue
+            if "completed_steps" in row:
+                progress = None
+                continue
             if (isinstance(row.get("leaders"), dict) and "epoch" not in row
                     and isinstance(row["leaders"].get("deep"), dict)):
                 final.update(best_epoch=row["leaders"]["deep"].get("epoch"))
@@ -293,11 +378,16 @@ def parse_log(lines, phase=None):
 
 # One line across Windows -> WSL. Prefer the newest tmux-backed log, falling
 # back to the most recent finished log. Nothing is written on the remote host.
-REMOTE = " ".join(line.strip() for line in r"""
+ROOTS = {
+    "a800": "root=${WORK_ROOT:-/root/autodl-tmp/t2s_work};",
+    "colab": " ".join(line.strip() for line in r"""
 root=${WORK_ROOT:-/content/t2s_work};
 if [ ! -d "$root" ] && [ -z "$WORK_ROOT" ] && [ -d /content/drive/MyDrive ]; then
   root=/content/drive/MyDrive/T2S-Text2Smiles;
 fi;
+""".splitlines()),
+}
+SCAN = " ".join(line.strip() for line in r"""
 echo __GPU__;
 nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader,nounits || exit 1;
 echo __TMUX__; tmux ls 2>/dev/null || true;
@@ -316,6 +406,7 @@ echo __ROWS__; if [ -n "$log" ]; then grep -E '^\{|^Phase [AB]:' "$log" || true;
 echo; echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
 echo; echo __CHECKPOINTS__; ls -lh "$root"/checkpoints/*/* 2>/dev/null || true
 """.splitlines())
+REMOTE = ROOTS["colab"] + " " + SCAN  # Used by monitor_colab.py and colab_job.sh.
 
 
 def parse_remote(output):
@@ -345,22 +436,22 @@ def parse_remote(output):
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
-def fetch_remote(snapshot=False):
+def fetch_remote(snapshot=False, remote_host="colab"):
     cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-           "colab", REMOTE]
-    if snapshot:
+           remote_host, ROOTS[remote_host] + " " + SCAN]
+    if snapshot and remote_host == "colab":
         cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
                     "timeout", "-k", "1", "15"]
     proc = subprocess.run(cmd, capture_output=True, timeout=20, encoding="utf-8", errors="replace")
-    if snapshot and proc.returncode == 73:
+    if snapshot and remote_host == "colab" and proc.returncode == 73:
         return None  # A foreground sync/transfer holds the single SSH slot.
-    if snapshot and proc.returncode == 124:
+    if snapshot and remote_host == "colab" and proc.returncode == 124:
         raise RuntimeError("SSH snapshot timed out after 15s")
     if proc.returncode:
         error = (proc.stderr or proc.stdout).replace("\0", "").strip()
         # Colab's proxy emits the useful reason before SSH's generic kex error.
         # Never take over a training monitor's connection.
-        if "Already-active SSH session" in error or "HTTP 429" in error:
+        if remote_host == "colab" and ("Already-active SSH session" in error or "HTTP 429" in error):
             raise RuntimeError("Colab SSH busy (HTTP 429): another session is connected")
         raise RuntimeError(error.splitlines()[-1][:180] if error else f"SSH exit {proc.returncode}")
     return parse_remote(proc.stdout)
@@ -432,7 +523,7 @@ def merge_snapshot(base, snap):
 
 
 def apply_snapshot(root, colab):
-    path = Path(root) / "live_colab.json"
+    path = Path(root) / f"live_{colab.get('host', 'colab')}.json"
     stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
     busy = "429" in (colab["error"] or "")
     if not busy and colab["last_ok_at"] and stamp <= datetime.fromisoformat(colab["last_ok_at"]):
@@ -446,7 +537,9 @@ def apply_snapshot(root, colab):
 class Telemetry:
     """Single writer, immutable published snapshots. No I/O under the state lock."""
 
-    def __init__(self, root=ARTIFACTS, interval=20, remote=True, write_snapshot=False):
+    def __init__(self, root=ARTIFACTS, interval=20, remote=True, write_snapshot=False, remote_host="colab"):
+        if remote_host not in ROOTS:
+            raise ValueError("Unknown SSH host")
         self.write_snapshot = write_snapshot
         self.root, self.interval = root, interval
         self.lock = threading.Lock()
@@ -455,7 +548,7 @@ class Telemetry:
         self.thread = threading.Thread(target=self.poll, name="t2s-poller", daemon=True)
         self.state = dict(updated_at=None, revision=0, polling=False, disks={},
                           local=dict(m0=None, runs={}, errors=[]),
-                          colab=dict(enabled=remote, online=False, error=None,
+                          colab=dict(enabled=remote, host=remote_host, online=False, error=None,
                                      last_ok_at=None, last_ok_data=None, snapshot_at=None))
 
     def snapshot(self):
@@ -469,6 +562,7 @@ class Telemetry:
     def refresh(self):
         previous = self.snapshot()
         colab = previous["colab"].copy()
+        snapshot = self.root / f"live_{colab['host']}.json"
         try:
             local = load_artifacts(self.root)
         except Exception as exc:
@@ -476,12 +570,15 @@ class Telemetry:
         self.publish(disks=disk_health(), local=local, polling=True)
         if colab["enabled"]:
             try:
-                data = fetch_remote(snapshot=True) if self.write_snapshot else fetch_remote()
+                options = dict(remote_host=colab["host"]) if colab["host"] != "colab" else {}
+                if self.write_snapshot:
+                    options["snapshot"] = True
+                data = fetch_remote(**options)
                 if data is not None:
                     if self.write_snapshot:
-                        tmp = self.root / "live_colab.json.tmp"
+                        tmp = snapshot.with_suffix(".json.tmp")
                         tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf8")
-                        tmp.replace(self.root / "live_colab.json")
+                        tmp.replace(snapshot)
                     colab.update(online=True, error=None, last_ok_at=datetime.now(timezone.utc).isoformat(),
                                  last_ok_data=data, snapshot_at=None)
             except subprocess.TimeoutExpired:
@@ -494,7 +591,7 @@ class Telemetry:
             pass
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             # The monitor may still be writing; keep the last usable data.
-            local = dict(local, errors=[*local["errors"], "live_colab.json"])
+            local = dict(local, errors=[*local["errors"], snapshot.name])
         self.publish(local=local, colab=colab, updated_at=now(),
                      revision=previous["revision"] + 1, polling=False)
 
@@ -554,8 +651,10 @@ def main():
     parser.add_argument("--artifacts-dir", type=Path, default=ARTIFACTS)
     parser.add_argument("--poll-interval", type=float, default=20)
     parser.add_argument("--no-remote", action="store_true")
+    parser.add_argument("--remote-host", choices=tuple(ROOTS), default="colab",
+                        help="WSL SSH alias and matching workspace (default: colab)")
     parser.add_argument("--write-snapshot", action="store_true",
-                        help="Use one short SSH poll and atomically publish live_colab.json")
+                        help="Use one short SSH poll and atomically publish live_<host>.json")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
     if args.smoke_test:
@@ -565,7 +664,8 @@ def main():
         return
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         parser.error("--poll-interval must be positive and finite")
-    telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote, args.write_snapshot)
+    telemetry = Telemetry(args.artifacts_dir, args.poll_interval, not args.no_remote,
+                          args.write_snapshot, args.remote_host)
     with DashboardServer((args.host, args.port), telemetry) as server:
         print(f"Dashboard: http://{args.host}:{server.server_port}/", flush=True)
         try:

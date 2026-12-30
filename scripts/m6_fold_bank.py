@@ -1,5 +1,6 @@
 """M6 out-of-sample mining. No reference inputs or reference-based beam pruning."""
 import argparse
+from functools import partial
 import gc
 import hashlib
 import json
@@ -71,6 +72,18 @@ def _usable(tok, limit, smiles):
     return len(tokens) + 2 <= limit and all(t in tok.token_to_id for t in tokens)
 
 
+def _decode_row(tok, limit, sequences):
+    """CPU worker equivalent of Hybrid.smiles + _usable; no model or reference arguments."""
+    row, usable = [], {}
+    for seq in sequences:
+        sf = tok.decode(seq)
+        smiles = "" if "<unk>" in sf else vae.selfies_to_canonical_smiles(sf) or ""
+        row.append(smiles)
+        if smiles and smiles not in usable:
+            usable[smiles] = _usable(tok, limit, smiles)
+    return row, usable
+
+
 def _check(bank, n, beam, alpha):
     rows = bank["groups"]
     if len(rows) != n or any(len(row) != beam for row in rows):
@@ -86,7 +99,8 @@ def _check(bank, n, beam, alpha):
 
 
 @torch.no_grad()
-def generate_bank(h, model, ds, count, *, beam=10, drop=False, progress=None, identity=None):
+def generate_bank(h, model, ds, count, *, beam=10, drop=False, progress=None, identity=None,
+                  workers=None, slots=320):
     """Incremental KV decode. Only text length influences batching; restore row order.
 
     For long runs, publish hashed, completed chunks before advancing the cursor.
@@ -101,7 +115,11 @@ def generate_bank(h, model, ds, count, *, beam=10, drop=False, progress=None, id
     alpha, limit = h.c["length_penalty"], h.c["max_mol_len"]
     setup = dict(identity=identity, order_sha256=digest_json(order), beam=beam, count=count, drop=drop)
     # Bound the number of live KV slots, including for the independent B16 search.
-    batch = min(32, max(1, 320 // beam)) if beam > 1 else 128
+    if slots < 10:
+        raise ValueError("Expected at least ten KV slots")
+    if slots != 320:
+        setup["slots"] = slots  # retain byte-compatible default M6-1 progress metadata
+    batch = min(slots // 10, max(1, slots // beam)) if beam > 1 else 128
     state = dict(setup=setup, parts=[], seconds=0., retries=0, batch=batch)
     if progress is not None:
         if not identity:
@@ -149,7 +167,13 @@ def generate_bank(h, model, ds, count, *, beam=10, drop=False, progress=None, id
             trace["parents"] = F.pad(parents, (0, limit - 1 - parents.size(2)), value=-1)
             for key, value in dict(trace, logp=lp).items():
                 fields.setdefault(key, []).append(value.cpu())
-            rows.extend([[h.smiles(s) for s in row] for row in seq.tolist()])
+            if workers is None:
+                rows.extend([[h.smiles(s) for s in row] for row in seq.tolist()])
+            else:
+                # Ordered map; only Python IDs + tokenizer cross the process boundary.
+                for row, eligibility in workers.map(partial(_decode_row, tok, limit), seq.tolist()):
+                    rows.append(row)
+                    usable.update(eligibility)
             del seq, lp, trace
             cursor += len(idx)
         for row in rows:

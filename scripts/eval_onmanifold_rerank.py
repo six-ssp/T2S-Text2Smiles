@@ -30,10 +30,11 @@ def consensus(groups):
 
 
 @torch.inference_mode()
-def reencode(data, groups, text, *, return_latents=False):
+def reencode(data, groups, text, *, return_latents=False, workers=None):
     """Canonical SELFIES only. Never truncate a graph to manufacture a cosine."""
     unique = list(dict.fromkeys(s for row in groups for s in row if s))
-    rows = [dict(smiles=s, selfies=sf) for s in unique if (sf := smiles_to_selfies(s))]
+    converted = (workers.map(smiles_to_selfies, unique, 32) if workers else map(smiles_to_selfies, unique))
+    rows = [dict(smiles=s, selfies=sf) for s, sf in zip(unique, converted, strict=True) if sf]
     _, kept = vae.encode_rows(data.tok, [], rows, data.cfg["data"]["max_mol_len"])
     kept = [r for r in kept if data.tok.unk_id not in r["ids"]]
     lookup = {r["smiles"]: i+1 for i, r in enumerate(kept)}

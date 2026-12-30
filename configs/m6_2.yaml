@@ -1,0 +1,19 @@
+# Fixed matched arms. Both see the same eight candidates in the same order.
+verifier:
+  seed: 42
+  text_model_name: allenai/scibert_scivocab_uncased
+  freeze_layers: 4
+  dropout: 0.1
+  precision: bf16  # resolve_amp_dtype falls back to scaled FP16 on T4
+  epochs: 3
+  batch_size: 8    # groups per microbatch
+  grad_accum: 2
+  grad_clip: 1.0
+  weight_decay: 0.01
+  warmup_fraction: 0.05
+  lr_backbone: 2.0e-5
+  min_lr_backbone: 2.0e-6
+  lr_added: 2.0e-4
+  min_lr_added: 2.0e-5
+  margin: 0.50
+  pair_weight: 0.20
