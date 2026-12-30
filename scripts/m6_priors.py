@@ -105,14 +105,14 @@ class PriorData(Stage3):
         return out
 
 
-def _fit(data, kind, save, report, resume):
+def _fit(data, kind, save, report, resume, *, train_split="train_no_D", guard=None):
     from train_align_v3 import _rng, _restore
 
     flow = kind == "flow_prior"
     cfg = data.cfg
     c = cfg[kind]
     batch, epochs = c["batch_size"], c["epochs"]
-    train = data.split("train_no_D", sequence=flow)
+    train = data.split(train_split, sequence=flow)
     val = None if flow else data.split("val_len256")
     n = len(train["e_text"])
     steps = n // batch if flow else math.ceil(n / batch)
@@ -129,7 +129,7 @@ def _fit(data, kind, save, report, resume):
     opt = torch.optim.AdamW(net.parameters(), lr=c["lr"], weight_decay=c.get("weight_decay", .01),
                             fused=data.enabled)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, schedule)
-    scaler = torch.amp.GradScaler("cuda", enabled=data.enabled, init_scale=1024.)
+    scaler = torch.amp.GradScaler("cuda", enabled=getattr(data, "scale", data.enabled), init_scale=1024.)
     history, step, elapsed = [], 0, 0.
     if resume:
         state = vae.load_checkpoint(resume, net, opt, sched, scaler, ema)
@@ -141,7 +141,7 @@ def _fit(data, kind, save, report, resume):
             raise ValueError("Mismatched epoch/step")
         _restore(extra["rng"])
     start = time.monotonic() - elapsed
-    emit(run=RUNS[kind], rows=n, steps=steps, epochs=epochs, resume_step=step)
+    emit(run=save.name, rows=n, steps=steps, epochs=epochs, resume_step=step)
     for epoch in range(len(history)+1, epochs+1):
         tick = time.monotonic()
         if data.enabled:
@@ -161,7 +161,8 @@ def _fit(data, kind, save, report, resume):
                     out = net.compute_loss(e, z)
             scaler.scale(out["loss"]).backward()
             scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(net.parameters(), c.get("grad_clip", 1.))
+            torch.nn.utils.clip_grad_norm_(net.parameters(), c.get("grad_clip", 1.),
+                                           error_if_nonfinite=not scaler.is_enabled())
             prev = scaler.get_scale()
             scaler.step(opt)
             scaler.update()
@@ -184,6 +185,10 @@ def _fit(data, kind, save, report, resume):
             net.eval()
             with torch.inference_mode(), data.amp():
                 row["val_mse"] = F.mse_loss(net(val["e_text"].float()).float(), val["z_norm"].float()).item()
+        if save.name != RUNS[kind]:
+            row.update(run=save.name, phase=kind, examples=n)
+        if guard:
+            guard(data.root, 1)
         if data.enabled and shutil.disk_usage(data.root).free < 6 * 2**30:
             raise OSError("Insufficient headroom for prior checkpoint")
         if epoch in c["validate"]:
@@ -205,10 +210,10 @@ def _fit(data, kind, save, report, resume):
 @torch.inference_mode()
 def diagnostic(data, net, val, flow, size, *, full=False):
     from sample_and_eval import fcd
-    c = data.cfg["flow_prior"]
     text = val["e_text"].float()
     with data.amp():
         if flow:
+            c = data.cfg["flow_prior"]
             noise = torch.randn(val["z_norm"][:size].shape, device=data.device,
                                 generator=torch.Generator(device=data.device).manual_seed(42))
             z = torch.cat([net.sample(text[i], val["text_seq"][i], val["text_pad_mask"][i],
@@ -266,8 +271,9 @@ def _select(data, kind, save, history, elapsed):
                 peak_vram_mb=max(r["peak_vram_mb"] for r in history), elapsed=elapsed+time.monotonic()-start)
 
 
-def run(data, kind, resume=None, auto=False, *, fit_only=False):
-    run_name = RUNS[kind]
+def run(data, kind, resume=None, auto=False, *, fit_only=False, run_name=None,
+        train_split="train_no_D", guard=None):
+    run_name = run_name or RUNS[kind]
     save = data.root / "checkpoints" / run_name
     report = data.root / "runs" / run_name / "metrics.json"
     latest = save / "latest.pt"
@@ -281,7 +287,7 @@ def run(data, kind, resume=None, auto=False, *, fit_only=False):
     if not resume and latest.exists():
         raise FileExistsError("Use --auto-resume")
     if data.smoke or fit_only:
-        history, elapsed = _fit(data, kind, save, report, resume)
+        history, elapsed = _fit(data, kind, save, report, resume, train_split=train_split, guard=guard)
         if fit_only:
             return
     else:

@@ -28,14 +28,18 @@ STEREO = re.compile(r"(?<![a-zA-Z])(?:\d*[RSEZ](?=[),\]-])|[DL][-‐‑]|"
                     r"(?i:cis|trans|alpha|beta|α|β)(?![a-zA-Z]))")
 
 
-def epoch_batches(tokens, repeat, size, seed):
+def epoch_batches(tokens, repeat, size, seed, *, keep_tail=False):
     """Repeat by row index. Keep different captions of the same key as positives."""
     rng = random.Random(seed)
     order = list(range(len(tokens))) + list(range(repeat))
     rng.shuffle(order)
-    order = order[:len(order)//size*size]
+    if not keep_tail:
+        order = order[:len(order)//size*size]
     order.sort(key=lambda i: (len(tokens[i])-1)//8)
     batches = list(vae.batches(order, size))
+    if keep_tail and len(batches) > 1 and len(batches[-1]) == 1:
+        # A singleton would have no in-batch negatives.
+        batches[-1].append(batches[-2].pop())
     if repeat:
         members = [set(batch) for batch in batches]
         for i, batch in enumerate(batches):
@@ -211,7 +215,8 @@ def train_epoch(data, model, cache, batches, tokens, phase, phase_epoch, step, o
         hard_epoch = phase_epoch if phase == "hard" else None
         flags, hard, counts = cache["targets"].batch(batch, hard_epoch)
         flags = {k: v.to(data.device) for k, v in flags.items()}
-        z = augmented(cache, torch.tensor(batch), data.cfg["data"]["smiles_aug_prob"])
+        prob = c.get("smiles_aug_prob", data.cfg["data"]["smiles_aug_prob"])
+        z = augmented(cache, torch.tensor(batch), prob)
         z = z.to(data.device, dtype=torch.float32)
         z.add_(torch.randn_like(z), alpha=c["noise_std"])
         if hard is not None:
@@ -268,7 +273,8 @@ def train_epoch(data, model, cache, batches, tokens, phase, phase_epoch, step, o
         totals.update(values)
         masks.update(counts)
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), c["grad_clip"])
+        torch.nn.utils.clip_grad_norm_(model.parameters(), c["grad_clip"],
+                                       error_if_nonfinite=not scaler.is_enabled())
         scale = scaler.get_scale()
         scaler.step(opt)
         scaler.update()
@@ -319,8 +325,7 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
     c, seed = cfg["alignment"], cfg["project"]["seed"]
     vae.set_seed(seed)
     save = root / "checkpoints" / RUN
-    metrics = root / "runs" / RUN / "metrics.json"
-    latest, best, candidate = save / "latest.pt", save / "best.pt", save / "candidate.pt"
+    latest, best = save / "latest.pt", save / "best.pt"
     if auto_resume and latest.exists():
         resume = latest
     if not resume and (latest.exists() or best.exists()):
@@ -348,6 +353,18 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
     val_tokens = model.tokenize(data.val)
     source = dict(chebi=cache["provenance"], negatives_sha256=summary["sha256"],
                   splits_sha256=data.splits_sha256, tokenizer_sha256=tokenizer_hash(model))
+    return fit(data, model, cache, tokens, val_tokens, summary, source, RUN, resume,
+               stop_after_broad=stop_after_broad)
+
+
+def fit(data, model, cache, tokens, val_tokens, summary, source, run_name, resume, *,
+        stop_after_broad=False, keep_tail=False, guard=None):
+    """Shared two-phase optimization, with caller-owned data and checkpoint namespace."""
+    root, cfg = data.root, data.cfg
+    c, seed = cfg["alignment"], cfg["project"]["seed"]
+    save = root / "checkpoints" / run_name
+    metrics = root / "runs" / run_name / "metrics.json"
+    latest, best, candidate = save / "latest.pt", save / "best.pt", save / "candidate.pt"
     history, leaders, step, checkpointed, partial = [], {}, 0, False, {}
     state = read_pt(resume) if resume else None
     elapsed = 0.
@@ -383,6 +400,8 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
                     peak_vram_mb=max(r["peak_vram_mb"] for r in history))
 
     def checkpoint(current_step, enabled, progress):
+        if guard:
+            guard(root, 3)
         if not data.smoke and shutil.disk_usage(root).free < 6*2**30:
             raise OSError("Insufficient disk headroom for alignment checkpoint")
         extra = dict(provenance=source, phase=phase, history=history, leaders=leaders, partial=progress,
@@ -404,7 +423,11 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
         selected = tokens if broad else tokens[:n]
         repeat = n if broad else 0
         size = c["batch_size"]
-        count = 1 if data.smoke else (len(selected) + repeat) // size
+        count = (len(selected) + repeat + (size-1 if keep_tail else 0)) // size
+        if data.smoke:
+            count = 1
+        if guard:
+            guard(root, 4, verbose=True)
         optim = optimizer_for(model, data, phase, count)
         if state and state["extra"]["phase"] == phase:
             model.load_state_dict(state["model"])
@@ -418,7 +441,7 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
         state = None
         for epoch in range(len(history)+1, end+1):
             local = epoch - first + 1
-            batches = epoch_batches(selected, repeat, size, seed+epoch)[:count]
+            batches = epoch_batches(selected, repeat, size, seed+epoch, keep_tail=keep_tail)[:count]
             if not partial:
                 vae.set_seed(seed+epoch)
             elif not 0 < partial["cursor"] < len(batches):
@@ -439,6 +462,11 @@ def run(data, resume=None, auto_resume=False, *, stop_after_broad=False):
                                         best_metric=score[0], config=cfg,
                                         extra=dict(provenance=source, phase=phase))
                     leaders[phase] = dict(score=score, epoch=epoch, phase_epoch=local, sha256=vae.digest(candidate))
+            if run_name != RUN:
+                row.update(run=run_name, min_batch=min(map(len, batches)),
+                           full_batches=sum(len(b) == size for b in batches))
+                if data.enabled:
+                    row["peak_vram_mb"] = max(row["peak_vram_mb"], torch.cuda.max_memory_allocated()/2**20)
             history.append(row)
             print(json.dumps(row, allow_nan=False), flush=True)
             checkpoint(step, checkpointed, {})

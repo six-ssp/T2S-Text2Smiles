@@ -167,7 +167,7 @@ def epoch_cap(p, epoch, elapsed, planned):
     return min(planned, max(p["min_epochs"], epoch, estimated))
 
 
-def optimization(h, phase, steps, progress):
+def optimization(h, phase, steps, progress, *, scale=None):
     c = h.c
     p = c["phases"][phase]
 
@@ -190,7 +190,8 @@ def optimization(h, phase, steps, progress):
     opt = torch.optim.AdamW([dict(params=params, lr=p["lr_" + k]) for k, params in groups.items()],
                             fused=h.data.enabled, weight_decay=c["weight_decay"])
     scheduler = torch.optim.lr_scheduler.LambdaLR(opt, [factor(k) for k in groups])
-    scaler = torch.amp.GradScaler("cuda", enabled=h.data.enabled, init_scale=1024)
+    # Legacy FP16 runs use the CUDA flag. BF16 keeps fused AdamW but disables scaling.
+    scaler = torch.amp.GradScaler("cuda", enabled=h.data.enabled if scale is None else scale, init_scale=1024)
     return opt, scheduler, scaler
 
 

@@ -34,11 +34,7 @@ class ResidualProjector(nn.Module):
 
 
 class SciBERTTextBackbone(nn.Module):
-    """Lazy HuggingFace SciBERT wrapper with configurable bottom-layer freezing.
-
-    Uses `allenai/scibert_scivocab_uncased` (pure scientific pretraining, zero ChEBI-20
-    SMILES leakage — directly avoiding the issue raised in LDMol Issue #6).
-    """
+    """Allow only scientific language pretraining; keep SciBERT as the legacy default."""
 
     def __init__(
         self,
@@ -49,8 +45,10 @@ class SciBERTTextBackbone(nn.Module):
         super().__init__()
         from transformers import AutoModel
 
-        if model_name != "allenai/scibert_scivocab_uncased":
-            raise ValueError("Expected pretrained SciBERT")
+        if model_name not in {"allenai/scibert_scivocab_uncased",
+                              "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract",
+                              "microsoft/BiomedNLP-BiomedBERT-base-uncased-abstract-fulltext"}:
+            raise ValueError("Expected pretrained SciBERT or BiomedBERT")
         self.backbone = AutoModel.from_pretrained(model_name)
         if gradient_checkpointing:
             self.backbone.gradient_checkpointing_enable(

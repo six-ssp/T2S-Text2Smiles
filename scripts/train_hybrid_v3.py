@@ -366,7 +366,8 @@ def train_epoch(h, ds, phase, epoch, optim, ema, progress, save):
         partial["samples"] += sum(map(len, group))
         partial["group"] = i + 1
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(params, c["grad_clip"])
+        torch.nn.utils.clip_grad_norm_(params, c["grad_clip"],
+                                       error_if_nonfinite=not scaler.is_enabled())
         before = scaler.get_scale()
         scaler.step(opt)
         scaler.update()

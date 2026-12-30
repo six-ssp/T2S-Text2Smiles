@@ -142,7 +142,7 @@ def optimizer_for(model, data, phase, batches):
               for k, lr in (("text", p["lr_text"]), ("project", p["lr_proj"]))]
     opt = torch.optim.AdamW(groups, weight_decay=c["weight_decay"], fused=data.enabled)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, [schedule("text"), schedule("proj")])
-    scaler = torch.amp.GradScaler("cuda", enabled=data.enabled, init_scale=1024)
+    scaler = torch.amp.GradScaler("cuda", enabled=getattr(data, "scale", data.enabled), init_scale=1024)
     return opt, sched, scaler
 
 

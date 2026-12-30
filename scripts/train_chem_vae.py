@@ -286,7 +286,8 @@ def train_epoch(model, ema, optimizer, scheduler, scaler, amp, data, epoch, step
         if (i + 1) % accum and i + 1 < len(data):
             continue
         scaler.unscale_(optimizer)
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), c["grad_clip"])
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), c["grad_clip"],
+                                              error_if_nonfinite=not scaler.is_enabled())
         if torch.isnan(norm):
             raise FloatingPointError("NaN gradient norm")
         scale = scaler.get_scale()
