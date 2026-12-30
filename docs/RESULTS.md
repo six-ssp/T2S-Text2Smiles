@@ -1,5 +1,15 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M7-1 · A800 validation only
+
+On 512 validation prompts the new hybrid recovered **149 exact structures
+with the predicted prior dropped**, versus 125 with all 48 slots. Fixed
+three-signal Beam-10 recovered 135, below M6-1B's 154 despite a larger
+oracle (260 vs 257). M7-1 did not evaluate ChEBI test or PCDes.
+
+[Validation tables and all 50 hybrid epochs](M7_1_RESULTS.md) ·
+[Corpus provenance, protocol and recovery](M7_1_RUN.md)
+
 ## M6-2 · Locked ranking experiment
 
 **The validation-selected rule remains M6-1B with three signals.**
