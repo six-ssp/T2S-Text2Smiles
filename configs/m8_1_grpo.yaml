@@ -12,8 +12,9 @@ clip_eps: 0.2
 kl_beta: 0.04
 adv_std_floor: 0.05
 adv_clip: 4.0
-lr_text: 3.0e-6
-lr_dec: 1.5e-5
+# Both arms: 0.2x the initial rates after the preregistered val_256 stop.
+lr_text: 6.0e-7
+lr_dec: 3.0e-6
 min_lr_fraction: 0.1
 warmup_steps: 75
 weight_decay: 0.01

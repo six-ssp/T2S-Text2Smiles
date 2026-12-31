@@ -8,7 +8,11 @@ whether a tiered reward improves those same endpoints over binary Exact.
 The clean SFT reference on the first 256 validation rows recovered 77
 structures (30.08%, bit Morgan .6767); its Retention R token NLL was
 .29062. This fixes the admissibility threshold at .44062 before training.
-Neither training reward nor Oracle@16 selects a checkpoint.
+Neither training reward nor Oracle@16 selects a checkpoint. The initial
+tiered pilot lost nine validation hits by step 300 (−3.52 percentage
+points), crossing the restart threshold. Both arms use one fifth of the
+pilot learning rates, with the same KL coefficient. The pilot is excluded
+from the comparison.
 
 The evaluation uses `test_previously_seen: true`. Strict Exact compares
 canonical isomeric SMILES; InChI agreement is reported separately.

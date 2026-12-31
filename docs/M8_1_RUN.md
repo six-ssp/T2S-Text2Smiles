@@ -60,6 +60,28 @@ the exclusion and source restriction here refer to the M8 updates.
   (>0.5) or a >3 percentage point loss of validation Exact at 300 as
   instability. Do not change the training design based on held-out scores.
 
+### Validation-only restart
+
+The initial tiered attempt at `71922c2` crossed the prespecified 3-point
+threshold at step 300. This was a **validation** stop, not a KL explosion.
+Rows below report the EMA; reward and sampled KL average the last 25 steps.
+
+| Step | Greedy Exact / 256 | Bit Morgan | R NLL | Reward | k3 |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 77 | .67673 | .29062 | — | — |
+| 150 | 76 | .67531 | .30332 | .84908 | .00478 |
+| 300 | 68 | .66096 | .31268 | .82724 | .00465 |
+
+The 9-hit decline (−3.516 pp) motivated a fivefold reduction in **both**
+peak LRs, preserving their ratio: text 3e−6 → 6e−7, decoder 1.5e−5 → 3e−6.
+β remains .04. The fresh comparison starts from Deep-35, not from the
+interrupted policy, optimizer or sampler. Both arms have the same revised
+schedule. This is a matched training comparison, not a symmetric search
+over hyperparameters: only the tiered pilot informed the LR change.
+The A800 archive `stage8_pilot01_tiered` is excluded from selection.
+Its metrics SHA-256 is
+`7f14e4933d7d40c0f6badd760277ec2ec1e04be257f64f68bef0283b96960e43`.
+
 ## Execution
 
 On Windows use the repository's offline SELFIES installation in
