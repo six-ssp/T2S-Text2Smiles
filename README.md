@@ -15,6 +15,20 @@
 
 </div>
 
+## M9-1 · Native-384 representation learning
+
+The [M9-1 protocol](docs/M9_1_RUN.md) separates molecular reconstruction
+and text–molecule retrieval from downstream generation. Its audited training
+corpus contains **1,075,000 pairs** (595,000 natural descriptions and 480,000
+systematic names) and **1,050,375 unique molecular identities**. Both pools
+exclude the full ChEBI validation and test panels, all identifiable structures
+in the official PCDes test range, and both retention panels. Neither full
+InChIKeys, connectivity blocks nor known CIDs overlap the deny-list.
+
+The native 384-token VAE and the v5 aligner select checkpoints on validation
+only. [Corpus counts and comparison panels](docs/RESULTS.md#m9-1--representation-learning)
+are reported separately from the M8 generation results below.
+
 ## M8-2 · Does the generator use its molecular bridge?
 
 **Yes on validation, but preference updates did not improve the selected

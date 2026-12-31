@@ -1,5 +1,26 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M9-1 · Representation learning
+
+The [M9-1 audit](M9_1_RUN.md) retained 1,075,000 text–molecule pairs
+and 1,050,375 distinct training InChIKeys. Natural descriptions account for
+55.35% of pairs. The vocabulary was fitted on training structures alone.
+All 16,868 retained structures with 201–384 SELFIES tokens, including boundary
+tokens, participate in training. The protected identity set includes all
+3,301 archived ChEBI validation rows, not a nominal 3,300-row subset.
+
+| Audit | Paired | Unlabeled |
+|:--|--:|--:|
+| Full InChIKey overlap | 0 | 0 |
+| Connectivity-block overlap | 0 | 0 |
+| Known CID overlap | 0 | 0 |
+
+The canonical 256-token panels retain the M7-2 denominators of 3,274
+validation and 3,273 test rows. Native 384-token panels contain 3,289 and
+3,290, respectively. Token coverage exceeds 99.99% in both; six rows on
+each panel contain an unknown token. They are not removed from scoring.
+These are corpus measurements, not reconstruction or retrieval scores.
+
 ## M8-2 · Dual-space generation
 
 **The generator used its learned molecular memory, but none of the
