@@ -82,6 +82,38 @@ The A800 archive `stage8_pilot01_tiered` is excluded from selection.
 Its metrics SHA-256 is
 `7f14e4933d7d40c0f6badd760277ec2ec1e04be257f64f68bef0283b96960e43`.
 
+### Matched runs at `ed3e2ef`
+
+Windows and A800 each passed 249 tests for the revised configuration
+(`01c757d2f0d68df26a5db7acac9fe34ad1bb2203b31a747bf594c6cb699249d7`).
+Both arms saw 40,773 ChEBI and 7,227 replay prompts including the partial
+second epoch. The shared ordered-index digest was
+`e1ac90af668e360842505571d95520dbea759c99fe08a0d718bb84a2bf0b9224`.
+The training reports differ in mode and weights, not seed, schedule, data
+or model provenance. Timings below exclude evaluation and checkpoint I/O
+for step throughput. Validation and retention entries are at the selected EMA.
+
+| Quantity | Exact-only | Tiered |
+|:--|--:|--:|
+| Rollout steps / AdamW updates | 1,500 / 3,000 | 1,500 / 3,000 |
+| Mean s/step · peak allocated GiB | 1.857 · 8.86 | 1.870 · 8.86 |
+| Mean active groups | 17.49% | 31.90% |
+| Mean k3 · token entropy (nats) | .000493 · .07090 | .000835 · .07067 |
+| Mean sampled Exact | .77168 | .77263 |
+| Mean reward, first → last 150 steps | .77432 → .77961 | .84690 → .84945 |
+| Selected step | 900 | 1,500 |
+| Validation hits / 256 · bit Morgan | 80 · .67877 | 79 · .68808 |
+| Validation NLL · validity | .29223 · 100% | .29648 · 100% |
+| R hits / 256 · bit Morgan · NLL | 20 · .38648 · .29474 | 22 · .39201 · .30235 |
+
+Raw rewards have different scales and must not be compared between arms.
+At the revised rates, tiered hit 77 → 76 → 74 on steps 0 → 150 → 300;
+the 1.17-point decrease did not trigger a restart. Step 300 averaged
+2.126 s/step, active fraction .325 and k3 .00050. R NLL was .29494.
+The best tiered checkpoints by hit count (450, 1,350 and 1,500) tied
+at 79; step 1,500 won on bit Morgan. The controls were not shortened to
+match the selected step.
+
 ## Execution
 
 On Windows use the repository's offline SELFIES installation in
@@ -141,3 +173,19 @@ seven files and writes `SHA256SUMS` in `E:\t2s_artifacts\m8_1`. Only those
 two M8 rolling checkpoints are eligible for pruning, after re-verification
 and only if free space is below 15 GiB. Revert the implementation commit in
 a clean worktree to undo source changes; upstream M7 checkpoints are read-only.
+
+## Completed run audit
+
+Both training jobs, the validation lock and the final evaluation exited 0.
+The lock binds validation SHA-256
+`b6de01d339935aae3d0ae0d2195213a9c671552f83effadd3c39d540279d7cf4`.
+The final scoring loop took 1,593 s excluding startup. All seven [artifact
+digests](M8_1_METRICS.md#verified-files) matched on the A800 and E:.
+After the final regression suite the A800 data volume had 29.92 GiB free;
+neither rolling checkpoint was pruned. The local dashboard loader recovered
+61 points per arm plus the locked results with no integrity errors.
+
+Final regressions: 249 passed on Windows (153.37 s) and 249 on A800
+(73.25 s). An independent SciPy binomial check of all 98 exact McNemar
+values agreed within 1e−12, and every difference in hit counts matched
+the corresponding number of rescues minus regressions.

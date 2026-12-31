@@ -17,14 +17,22 @@
 
 ## M8-1 · Can training improve the first hypothesis?
 
-The [matched experiment](docs/M8_1_RUN.md) starts two policies from M7-2's
-clean BiomedBERT generator. One uses strict Exact alone; the other adds
-alignment, fingerprint, composition and stereochemistry rewards. Greedy
-and independent raw beams measure the generator itself. The cosine reranker
-is evaluated separately. Checkpoint selection uses validation and a retention
-guard, never test performance. ChEBI is a previously evaluated benchmark
-(`test_previously_seen: true`); strict isomeric Exact is distinct from InChI
-agreement.
+**Neither GRPO arm reached 35% without reranking.** Starting from the same
+clean M7-2 BiomedBERT generator, tiered GRPO recovered **1,048/3,273**
+greedy structures versus 1,035 for SFT (paired p=.267). At raw Beam-16
+it recovered **1,072** versus 1,070 for SFT and 1,067 for exact-only GRPO.
+The tiered reward gave more groups a learning signal, but none of the
+four matched decoding comparisons established an Exact advantage.
+
+Validation selected **tiered Beam-10** for pure generation (1,073 test
+hits) and **exact-only + frozen cosine** overall (1,095 test hits).
+On 570 strict PCDes examples they recovered 24 and 30, respectively.
+ChEBI is a previously evaluated benchmark (`test_previously_seen: true`);
+strict isomeric Exact is distinct from InChI agreement.
+
+[Findings and validation lock](docs/RESULTS.md#m8-1--matched-policy-optimization) ·
+[All metrics and paired intervals](docs/M8_1_METRICS.md) ·
+[Protocol, restart and reproduction](docs/M8_1_RUN.md)
 
 ## M7-2 findings
 

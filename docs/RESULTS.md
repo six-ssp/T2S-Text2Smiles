@@ -2,6 +2,11 @@
 
 ## M8-1 · Matched policy optimization
 
+**The 35% pure-generation target was not reached.** Tiered GRPO activated
+more prompt groups than binary Exact (31.90% versus 17.49%), but the
+increase in within-group reward variation did not translate into a clear
+Exact advantage. [Full metrics, 98 paired comparisons and file digests](M8_1_METRICS.md).
+
 The [protocol and recovery guide](M8_1_RUN.md) separates two questions:
 whether GRPO improves pure greedy and raw beam decoding over SFT, and
 whether a tiered reward improves those same endpoints over binary Exact.
@@ -14,9 +19,72 @@ points), crossing the restart threshold. Both arms use one fifth of the
 pilot learning rates, with the same KL coefficient. The pilot is excluded
 from the comparison.
 
-The evaluation uses `test_previously_seen: true`. Strict Exact compares
-canonical isomeric SMILES; InChI agreement is reported separately.
-No held-out M8-1 scores are reported before validation lock and verification.
+### Validation lock
+
+Strict isomeric Exact counts out of 512; the value after the slash is
+bit Morgan. Beam widths were decoded independently. Space applies only
+the frozen v4 cosine and the normalized language-model score to Beam-16.
+Oracle@16 requires the reference and is never a decision rule.
+
+| Generator | Greedy | Beam-5 | Beam-10 | Beam-16 | Space | Oracle@16 |
+|:--|--:|--:|--:|--:|--:|--:|
+| M7-2 SFT | 165 / .6981 | 169 / .7209 | 170 / .7219 | 170 / .7219 | 182 / .7382 | 309 |
+| Exact-only | 170 / .6939 | 171 / .7090 | 171 / .7083 | 172 / .7100 | **185 / .7306** | 311 |
+| Tiered | 172 / .6989 | 172 / .7179 | **173 / .7193** | 173 / .7191 | 181 / .7272 | 305 |
+
+The pure choice was **tiered Beam-10** (33.79%); Morgan broke its tie
+with Beam-16. The overall choice was **exact-only + space** (36.13%).
+The validation LM coefficients were .25, .50 and .25 in table order;
+the cosine coefficient was 1. There was no verifier or ensemble.
+The SHA-256 lock
+`1c2df4233e99c2535aa102a53bf990fe830398bc9d9b86f02dd47c14bf6052ba`
+was sealed at 04:54:55 UTC on 2026-12-31 and verified before held-out
+scoring. The evaluation uses `test_previously_seen: true`. Strict Exact
+compares canonical isomeric SMILES; InChI agreement is reported separately.
+
+### Locked evaluation and matched ablations
+
+| Rule | Exact / 3,273 | Exact / 3,300 | InChI hits | Bit Morgan¹ | FCD¹ | Probes / 8 | PCDes 583 / 570² |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| SFT greedy | 1,035 (31.62%) | 1,035 (31.36%) | 1,044 | .6921 | .4766 | 6 | 28 / 28 |
+| Exact-only greedy | 1,043 (31.87%) | 1,043 (31.61%) | 1,051 | .6916 | .4688 | 6 | 26 / 26 |
+| Tiered greedy | 1,048 (32.02%) | 1,048 (31.76%) | 1,058 | .6930 | .4674 | 5 | 24 / 24 |
+| SFT Beam-16 | 1,070 (32.69%) | 1,070 (32.42%) | 1,077 | .7125 | .3942 | 6 | 28 / 28 |
+| Exact-only Beam-16 | 1,067 (32.60%) | 1,067 (32.33%) | 1,074 | .7095 | .3979 | 7 | 27 / 27 |
+| Tiered Beam-16 | 1,072 (32.75%) | 1,072 (32.48%) | 1,081 | .7107 | .4040 | 6 | 24 / 24 |
+| **Pure lock: tiered Beam-10** | **1,073 (32.78%)** | **1,073 (32.52%)** | 1,082 | .7108 | .4051 | 5 | 24 / 24 |
+| **Overall lock: exact-only + space** | **1,095 (33.46%)** | **1,095 (33.18%)** | 1,103 | .7232 | .3562 | 6 | 30 / 30 |
+
+¹ On the 3,273-row panel. Adding 27 empty predictions lowered validity
+from 100% to 99.18% for every M8 arm and left strict and InChI hit counts
+unchanged. SFT values come from the verified M7-2 archive.
+² Counts, not percentages. Both subsets use one PCDes trace with no retuning.
+
+**Internalization.** Relative to SFT, tiered greedy gained 13 hits
+(+0.40 pp, paired 95% CI −0.24 to +1.07, p=.2672). At matched Beam-16,
+it gained two (+0.06 pp, −0.58 to +0.70, p=.9267). Oracle@16 fell
+from 1,886 to 1,859 for tiered and 1,856 for exact-only. The validation
+choice of Beam-10 stands even though tiered Beam-5 recovered one more
+test molecule. Greedy-to-beam comparisons confound learning with search.
+
+**Reward shaping.** Against exact-only GRPO the tiered differences were
++5, +6, +7 and +5 hits for greedy and widths 5, 10 and 16. The largest,
+at Beam-10, was +0.21 pp (−0.34 to +0.79, p=.5203). All four paired
+intervals include zero. This single-seed study does not establish
+superiority or equivalence. The overall lock was close to the archived
+M7 control (+2 hits, p=.9312) and below the single and dual RDKit rules
+(−31 and −50 hits, nominal p=.0396 and .0089). These are unadjusted
+two-sided exact McNemar tests; intervals use 10,000 paired prompt-cluster
+resamples.
+
+**Transfer and retention.** Both EMA selections passed the R guard
+(NLL .29474 exact-only, .30235 tiered, versus .29062 SFT). This did
+not ensure preserved zero-shot Exact: on strict PCDes tiered greedy and
+Beam-16 each recovered 24 versus 28 for SFT. The overall lock recovered
+30/570 (5.26%, Morgan .4251) versus 31 for M7 single RDKit. Each M8
+Beam-16 bank covered seven of eight probe targets; only beta-lactam was
+absent. The overall lock missed caffeine as well, while the pure lock
+missed 3-fluoropyridine and palmitic acid in addition to beta-lactam.
 
 ## M7-2 · Removing the predicted prior
 
