@@ -11,11 +11,22 @@
 ![ChEBI-20 InChIKey audit](https://img.shields.io/badge/ChEBI--20-InChIKey_audit-126B83?style=flat-square)
 ![License not specified](https://img.shields.io/badge/License-not_specified-64748B?style=flat-square)
 
-[Results](docs/RESULTS.md) · [PCDes](#pcdes--external-zero-shot-benchmark) · [M6 design](docs/M6_RESEARCH.md) · [Dashboard](#live-monitoring-dashboard) · [Run M7](#reproduce-m7) · [All stages](#reproducing-each-stage)
+[Results](docs/RESULTS.md) · [M8-1 GRPO](docs/M8_1_RUN.md) · [PCDes](#pcdes--external-zero-shot-benchmark) · [M6 design](docs/M6_RESEARCH.md) · [Dashboard](#live-monitoring-dashboard) · [Run M7](#reproduce-m7) · [All stages](#reproducing-each-stage)
 
 </div>
 
-## Key Findings
+## M8-1 · Can training improve the first hypothesis?
+
+The [matched experiment](docs/M8_1_RUN.md) starts two policies from M7-2's
+clean BiomedBERT generator. One uses strict Exact alone; the other adds
+alignment, fingerprint, composition and stereochemistry rewards. Greedy
+and independent raw beams measure the generator itself. The cosine reranker
+is evaluated separately. Checkpoint selection uses validation and a retention
+guard, never test performance. ChEBI is a previously evaluated benchmark
+(`test_previously_seen: true`); strict isomeric Exact is distinct from InChI
+agreement.
+
+## M7-2 findings
 
 - **34.40% exact on ChEBI-20 with one generator.** The clean BiomedBERT model with RDKit ranking recovered **1,126/3,273** structures. That is 215 more than M6-2 RDKit (+6.57 percentage points, paired 95% CI +5.19 to +7.97).
 - **The ensemble improved similarity, not exact recovery.** Validation selected the dual SMILES-only rule: **1,117/3,273**, Morgan **.7324** versus .7278 for the single. A separately locked RDKit ensemble reached **1,145/3,273 (34.98%)** and .7349. It did not win validation, so we report it without switching the production rule.

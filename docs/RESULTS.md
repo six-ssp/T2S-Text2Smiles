@@ -1,5 +1,19 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M8-1 · Matched policy optimization
+
+The [protocol and recovery guide](M8_1_RUN.md) separates two questions:
+whether GRPO improves pure greedy and raw beam decoding over SFT, and
+whether a tiered reward improves those same endpoints over binary Exact.
+The clean SFT reference on the first 256 validation rows recovered 77
+structures (30.08%, bit Morgan .6767); its Retention R token NLL was
+.29062. This fixes the admissibility threshold at .44062 before training.
+Neither training reward nor Oracle@16 selects a checkpoint.
+
+The evaluation uses `test_previously_seen: true`. Strict Exact compares
+canonical isomeric SMILES; InChI agreement is reported separately.
+No held-out M8-1 scores are reported before validation lock and verification.
+
 ## M7-2 · Removing the predicted prior
 
 **Locked results:** single RDKit **1,126/3,273** on ChEBI; validation-preferred dual SMILES **1,117/3,273**. On strict PCDes both reached **31/570**. The separately locked dual RDKit arm recovered **1,145** ChEBI structures but was not selected for deployment.

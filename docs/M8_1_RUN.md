@@ -1,0 +1,121 @@
+# M8-1 · Matched GRPO on the A800
+
+The intervention is the reward used to update **one** null-prior generator.
+A raw result uses the first decoded hypothesis without a validity filter,
+retriever, verifier, consensus vote or second generator. The separate space
+reranker is not evidence for internalization. The 35% target applies to pure
+decoding, not the oracle or the space reranker.
+
+## Frozen inputs and firewall
+
+The original M7 loaders verify each digest against its training report and
+check the phase, model configuration, corpus manifest, tokenizer and text
+shard order. Both policy and reference start at the same Deep-35 EMA.
+
+| Role | Checkpoint under `$WORK_ROOT/checkpoints` | SHA-256 |
+|:--|:--|:--|
+| Initial policy and fixed reference | `stage7_hybrid_v4_clean/best.pt` | `b6ded8aed60bb78dbfac68567b5a9850265f072461be1b4a5cfb14e3d799e2fa` |
+| Posterior mean | `stage7_vae_large/best.pt` | `45b23956ce6133df542aecf5f02306b17cfedac9978468721c22993be29fd77d` |
+| Frozen projection and pooled text | `stage7_align_v4/best.pt` | `84cb7df0f9530865e48b376691732b5429aba452a9f63f283c1e4be98d4d4902` |
+
+The M7 corpus manifest (`b009e79d3a02d3d3fc06ca845a55a495135049c425eae3921aa140a1783b635c`)
+binds the existing union of 7,423 excluded full InChIKeys. It includes validation,
+ChEBI test, all 583 PCDes identities and Retention R. Training rechecks the
+exclusion list without loading any test prompts, test outcomes or probe targets.
+The 280,000-row external shard is **not** the replay pool. Only the 82,764
+records with final caption origin `pubchemstm` are eligible. At each epoch,
+shuffle 26,015 eligible `train_no_leak` prompts with the next 4,591 indices
+from a cyclic permutation of those records. The stream spans epoch boundaries
+without dropping the tail. The seed, replay windows and full 48,000-prompt
+order are bound to both reports. The upstream SFT saw a broader mix in M7;
+the exclusion and source restriction here refer to the M8 updates.
+
+## Optimization and selection
+
+- [Configuration](../configs/m8_1_grpo.yaml) · [trainer](../scripts/train_m8_grpo.py) ·
+  [reward components](../src/t2s/utils/rl_rewards.py). Use BF16 autocast and
+  TF32 on A800, not on T4. The cached text vectors are independent of the
+  trainable policy. After deduplication, encode canonical SELFIES once per
+  rollout batch; an overlength or OOV graph has no cosine, not a truncated graph.
+- Each step draws 8 samples for each of 32 prompts at temperature 0.85 and
+  top-p 0.95. The raw policy probabilities in the clipped surrogate are
+  teacher-forced, not renormalized after nucleus sampling. Dropout is off;
+  gradients still propagate to the text encoder. Each inner epoch accumulates
+  four 8-prompt micro-batches and takes one AdamW update. Thus 1,500 steps
+  mean **3,000 optimizer updates** and **384,000 sampled sequences** per arm.
+  LR warmup/decay advances per rollout; EMA warmup advances per optimizer update.
+- Tiered weights are 0.20 for clipped alignment cosine, 0.25 for bit Morgan,
+  0.20 for composition, 0.10 for stereo and 0.25 for strict Exact. Invalid
+  candidates score zero. The control computes the same diagnostics but only
+  weights Exact. Groups with population SD below 0.0001 get zero advantage;
+  otherwise divide by SD floored at 0.05 and clip to ±4. Token reductions
+  exclude padding, include EOS and give each sequence equal weight. KL is
+  the sampled-token k3 estimate, **not** full-vocabulary KL.
+- Step 0 is the SFT validation baseline, not a sampled reward. Every 25 steps
+  publish window means; every 150 steps evaluate EMA and save full state.
+  Maximize strict greedy Exact on the first 256 validation rows, breaking ties
+  by bit Morgan then earlier step. Require R token NLL ≤ baseline + 0.15.
+  Step 0 remains eligible. Verify pending EMA hashes on recovery.
+- Audit the tiered trajectory at 0, 150 and 300. Treat sustained KL explosion
+  (>0.5) or a >3 percentage point loss of validation Exact at 300 as
+  instability. Do not change the training design based on held-out scores.
+
+## Execution
+
+On Windows use the repository's offline SELFIES installation in
+`.venv\m0` on `PYTHONPATH` alongside `src` and `scripts`. Run
+`python scripts/train_m8_grpo.py --smoke-test` and
+`python scripts/eval_m8_1.py --smoke-test`. Use
+`python -m pytest -q --basetemp="E:\project\T2S-Text2Smiles\.pytest_tmp"`
+and remove that dedicated test directory immediately afterwards.
+
+From Ubuntu-20.04 in `/mnt/e/project/T2S-Text2Smiles`, run **one stage at a
+time**. Each launch returns before the job finishes. Check
+`bash scripts/a800_job.sh status NAME` and require exit 0 before proceeding.
+The A800 workspace is `/root/autodl-tmp/t2s_work`. Allow space for atomic
+replacements; M7's inherited startup guard also requires 28 GiB free.
+
+```bash
+bash scripts/a800_job.sh sync
+bash scripts/a800_job.sh run m81_check 'export HF_HUB_OFFLINE=1; python -m pytest -q --basetemp="$WORK_ROOT/tmp/m81pytest" && python scripts/train_m8_grpo.py --gpu-smoke'
+bash scripts/a800_job.sh run stage8_grpo_tiered 'export HF_HUB_OFFLINE=1; python scripts/train_m8_grpo.py --mode tiered --auto-resume'
+bash scripts/a800_job.sh run stage8_grpo_exact_only 'export HF_HUB_OFFLINE=1; python scripts/train_m8_grpo.py --mode exact_only --auto-resume'
+bash scripts/a800_job.sh run stage8_m8_1_lock 'export HF_HUB_OFFLINE=1; python scripts/eval_m8_1.py --validation-only'
+```
+
+The [evaluator](../scripts/eval_m8_1.py) searches independent widths 1, 5,
+10 and 16 on the same first 512 validation rows. It also sweeps the Beam-16
+score `a × length-normalized LM + b × v4 cosine` with `b=1` and
+`a ∈ {0.0625, 0.125, 0.25, 0.5, 1}`. The optional validation-only
+`--verifier-ceiling` reuses frozen M7 coefficients and cannot participate in
+selection. SFT is a comparator, not an M8 candidate. Maximize strict Exact
+then bit Morgan; prefer pure decoding, narrower beams and then the control
+on ties. Freeze the winner, pure alternative, candidate grid, ablations and
+source digests **before** launching the held-out command.
+
+```bash
+dir=/root/autodl-tmp/t2s_work/runs/stage8_m8_1
+seal=$(ssh -4 a800 "cd $dir && cat weights.lock.sha256")
+[[ $seal =~ ^[0-9a-f]{64}$ ]] && ssh -4 a800 "cd $dir && echo '$seal  weights.json' | sha256sum -c -" &&
+  bash scripts/a800_job.sh run stage8_m8_1_final "export HF_HUB_OFFLINE=1; python scripts/eval_m8_1.py --final $seal"
+# Only after final exits successfully:
+bash scripts/pull_m8_1.sh --prune-latest
+```
+
+One sealed prediction trace per corpus serves both denominators. Both RL
+arms' pure decoders are prespecified ablations, not an opportunity to reselect.
+The 27 excluded ChEBI rows contribute empty predictions on the 3,300-row
+denominator. The headline match is canonical isomeric SMILES; InChI agreement
+is a separate compatibility check. Sparse-count Morgan uses valid pairs.
+Comparisons use archived, order-verified M7 predictions (including the
+non-selected dual **RDKit**, not dual SMILES), two-sided exact McNemar and
+10,000 paired normalized-caption cluster bootstrap replicates. Intervals are
+pointwise and do not measure between-seed variance. `test_previously_seen: true`
+applies because earlier milestones used these benchmarks.
+
+Use the same command and seal to recover an interrupted final run. Completed
+traces are reused; completed evaluation cannot be repeated. The pull verifies
+seven files and writes `SHA256SUMS` in `E:\t2s_artifacts\m8_1`. Only those
+two M8 rolling checkpoints are eligible for pruning, after re-verification
+and only if free space is below 15 GiB. Revert the implementation commit in
+a clean worktree to undo source changes; upstream M7 checkpoints are read-only.
