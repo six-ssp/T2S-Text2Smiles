@@ -120,6 +120,8 @@ def stored(r, source, origin):
 
 
 def convert(item):
+    if item == "archive_overflow":
+        return item
     smi, text, cid, origin = item
     try:
         if origin == "mol_instructions":
@@ -240,7 +242,13 @@ def raw_rows(name, path):
         for smi, caption in parquet(path, ["molecule", "caption"]):
             yield smi, caption, None, name
     elif name == "iupac":
-        for cid, smi, title in parquet(path, ["CID", "SMILES", "iupac"]):
+        for cid, smi, title, archived in parquet(path, ["CID", "SMILES", "iupac", "SELFIES"]):
+            # Do not send out-of-budget symmetric graphs through costly InChI
+            # canonicalization (e.g. CID 170652618, 904 archive tokens).
+            # Only a prefilter: every retained graph is re-encoded by convert.
+            if archived and archived.count("[") + 2 > LIMIT:
+                yield "archive_overflow"
+                continue
             clean = " ".join((title or "").split())
             if len(clean) < 4 or not any(c.isalpha() for c in clean) or len(clean) > 640:
                 clean = None

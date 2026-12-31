@@ -54,6 +54,13 @@ def test_text_dedup_and_graph_budget(m9):
         m9.audit(same, d, unique=True)
 
 
+def test_pubchem_oversized_symmetric_graph_prefilter(m9, monkeypatch):
+    rows = [(170652618, "C", "name", "[C]"*904), (1, "CCO", "ethanol", "[C]"*382)]
+    monkeypatch.setattr(m9, "parquet", lambda *args: iter(rows))
+    a, b = map(m9.convert, m9.raw_rows("iupac", None))
+    assert a == "archive_overflow" and b["length"] == 5
+
+
 def test_compressed_export_deny_seal_train_only_vocab(m9, tmp_path):
     a = m9.convert(("CCO", "ethanol", 1, "iupac"))
     b = m9.convert(("CCCl", "chloroethane", 2, "iupac"))
