@@ -68,6 +68,13 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 #m72Cards dd{margin:4px 0 0;font:15px var(--mono)}
 #m72Note:not(:empty){margin:8px 0 14px}
 #m72Transfer strong{color:var(--mint)}
+#m8Pipeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px}
+#m8Pipeline .stage{text-align:left;display:block;font:inherit}
+#m8Pipeline button:hover{border-color:var(--mint)}
+#m8Pipeline .stage:after{display:none}
+#m8Pipeline .bar{margin:10px 0 7px}
+#m8Metrics:not(:empty){margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
+#m8Metrics strong{color:var(--mint)}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):not(:nth-child(6n)):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
 .stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
@@ -176,6 +183,13 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <div class="stat" id="disks"></div>
 </section>
 <div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
+<section id="m8" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M8-1 · GRPO 奖励对照</h2>
+ <span class="sub" id="m8Note"></span></div>
+ <div id="m8Pipeline"></div>
+ <div id="m8Charts"></div>
+ <div class="m5Grid" id="m8Metrics"></div>
+</section>
 <section id="m72" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>M7-2 · 单模型与双骨干集成</h2>
   <div class="row"><span class="sub" id="m72Lock"></span>
@@ -271,7 +285,9 @@ const m7Stages = [
  ['m7_hybrid_v4','阶段 4/5','Hybrid v4 双记忆',/^(m7|stage7)_hybrid/i],
  ['m7_1','验证 512','先验消融与束搜索',/^(m7|stage7)_(eval|m7_1|1$)/i]
 ];
-const stageFor = name => /^(m7_2($|_)|stage7_(hybrid_v4_clean|verifier_v2|m7_2|oof))/i.test(name)?'m7_2':
+const m8Names={stage8_grpo_tiered:'分层奖励 · 空间与化学',stage8_grpo_exact_only:'对照 · 仅精确匹配',stage8_m8_1:'验证锁定与留出评估'};
+const stageFor = name => Object.hasOwn(m8Names,name)?name:/^(m8_1|stage8_m8_1)(_|$)/i.test(name)?'stage8_m8_1':
+  /^(m7_2($|_)|stage7_(hybrid_v4_clean|verifier_v2|m7_2|oof))/i.test(name)?'m7_2':
   [...stages,...m7Stages].reverse().find(s=>s[3].test(name))?.[0];
 const epoch = r => r?.epoch!=null ? (({broad:'预',deep:'调',hard:'难',vae:'重建',mlp_baseline:'映射',smiles_only:'对照',neuro_symbolic:'符号',smiles_only_v2:'对照',neuro_symbolic_v2:'符号'})[r.phase]||r.phase||'')+(r.phase_epoch??r.epoch) : '—';
 let state, remote, live, runs, selected, manualChoice=false, refreshing=false;
@@ -350,12 +366,62 @@ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${ti
    <tbody>${rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>
    <p class="sub">${note}</p></article>`;
 
+function m8Comparison(){
+ const active=stageFor(live?.name), report=runs.stage8_m8_1;
+ $('m8').hidden=!Object.keys(m8Names).some(key=>runs[key]||active===key);
+ if($('m8').hidden)return;
+ const models={sft:'M7-2 SFT',tiered:'分层奖励',exact_only:'仅精确匹配'};
+ const decoders={greedy:'贪心',raw5:'原始 B5',raw10:'原始 B10',raw16:'原始 B16',space:'空间重排',oracle:'上限@16'};
+ const rule=report?.production;
+ $('m8Note').textContent=rule?'验证集锁定：'+models[rule.model]+' · '+decoders[rule.decoder]+' · SHA-256 '+report.weights_sha256.slice(0,12)+'…':
+   '第 0 步为 SFT 基线 · 验证集与保留面板各 256 条 · R NLL 允许增加 0.15';
+ $('m8Pipeline').innerHTML=Object.entries(m8Names).map(([key,title])=>{
+   const running=key===active&&live.running;
+   const run=key===active&&(running||!runs[key])?live:runs[key], m=run?.summary;
+   const status=running?(state.colab.online?'running':'stale'):run?.complete?'completed':run?'snapshot':'pending';
+   const label=status==='running'&&key==='stage8_m8_1'?'评估中':stageLabels[status];
+   let value=running?'正在准备':'等待数据', detail='';
+   if(key==='stage8_m8_1'){
+     if(run?.locked)value='锁定测试 · '+pct(m.exact_match)+'（3,273 条）';
+     else if(m?.decoder){
+       const split=({val:'验证',chebi:'ChEBI',probes:'手写探针',pcdes:'PCDes'})[m.split]||'评估';
+       value=split+' · '+models[m.model]+' · 已完成 '+decoders[m.decoder];
+     }
+     else if(m?.decoded)value='Beam='+size(m.beam)+' · 已解码 '+size(m.decoded)+' / '+size(m.count);
+     else if(running)value='正在评估单模型';
+   }else if(run?.history.length){
+     const step=run.latest.step??run.latest.global_step, total=run.total_steps??1500;
+     value='第 '+size(step)+' / '+size(total)+' 步 · 总奖励 '+fixed(m.reward_total);
+     detail='<div class="bar"><i style="width:'+widthPct(100*step/total)+'"></i></div><p>验证集 Greedy Exact '+pct(m.exact_match)+
+       ' · R NLL '+fixed(m.retention_nll)+(m.retention_nll>m.retention_limit?' <span class="warn">超出阈值</span>':'')+'</p>';
+   }
+   const info='<span class="between"><b>'+title+'</b>'+pill(label,status)+'</span><h3>'+esc(value)+'</h3>'+detail;
+   return key!=='stage8_m8_1'&&run?.history.length?
+     '<button class="stage '+status+'" data-run="'+(run===live?':live':key)+'" title="查看训练曲线">'+info+'</button>':
+     '<article class="stage '+status+'">'+info+'</article>';
+ }).join('');
+ let html='';
+ if(rule){
+   const rows=Object.entries(models).map(([model,title])=>[title,...Object.keys(decoders).map(d=>{
+     const value=size(report.val_512[model][d].exact_count);
+     return model===rule.model&&d===rule.decoder?'<strong>'+value+'</strong>':value;
+   })]);
+   const scopes={test_len256:'ChEBI ≤ 256',test_rdkit:'ChEBI 完整',paired_disjoint:'PCDes',all_disjoint:'PCDes 严格'};
+   const locked=Object.entries(scopes).map(([key,title])=>{
+     const m=report.locked[key];
+     return [title,size(m.count),size(m.exact_count),pct(m.exact_match),size(m.inchi_exact_count),fixed(m.morgan_fts)];
+   });
+   html=table('验证集 · 512 条',['单模型',...Object.values(decoders)],rows,
+     '表内为严格命中数。绿色为锁定规则；上限表示正确答案出现在 Beam=16 候选中。')+
+     table('锁定模型 · 零调参评估',['范围','条数','命中','精确率','InChI 命中','Morgan'],locked,
+       '精确率按规范异构 SMILES 计算。ChEBI 测试集已在前序实验中使用。');
+ }
+ $('m8Metrics').innerHTML=html;
+}
+
 function m7Comparison(){
  const active=stageFor(live?.name);
  const visible=state.colab.host==='a800'||m7Stages.some(([key])=>runs[key]||key===active);
- const chartsHost=active==='m7_2'&&live.running?$('m72Charts'):visible?$('m7Charts'):null;
- if(chartsHost&&!chartsHost.firstChild)chartsHost.append($('trainingCharts'));
- if(!chartsHost&&$('trainingCharts').parentElement.id)$('m5').after($('trainingCharts'));
  $('m7').hidden=!visible;
  if(!visible)return;
  const current=key=>key===active&&(live.running||!runs[key])?live:runs[key];
@@ -594,14 +660,16 @@ function comparison(){
  $('rows').innerHTML=entries.map(([name,r,isLive])=>{
    const s=r.summary, label=isLive?(state.colab.online?hostLabel():state.colab.snapshot_at?'本地快照':'缓存')+' · ':'';
    const testLabel=name==='m4'?'测试集 · Beam=8 三信号加权':'测试集';
-   const scope=['m6_1','m7_1'].includes(name)&&r.scope==='val_512'?'验证集 512 条 · Beam=10 三信号':
+   const scope=r.grpo?'验证 256 条 · 第 '+size(s.eval_step)+' 步':
+     name==='stage8_m8_1'&&r.locked?'锁定模型 · 测试集 3,273 条':
+     ['m6_1','m7_1'].includes(name)&&r.scope==='val_512'?'验证集 512 条 · Beam=10 三信号':
      name==='m7_corpus'?'完整 InChIKey 去重':name==='m7_hybrid_v4'&&r.scope==='val_256'?'验证 256 条 · 最佳微调':
      name==='m7_mlp_v4'&&r.scope==='val_512'?'验证集 512 条':
      name==='m7_2'&&r.scope==='test_len256'?'锁定单模型 · 测试集 3,273 条':
      name==='m6_2'&&r.scope==='test_len256'?'测试集 3,273 条 · '+armLabels[r.production.arm]:
      name==='m5_hybrid'&&['test','test_len256'].includes(r.scope)?'ChEBI-20 测试集 · Beam=10 三信号加权':
      ({test:testLabel,test_len256:'测试集（长度 ≤ 256）',val_all:'完整验证集',val_len256:'验证集（长度 ≤ 256）',validation:'验证集',val:'验证集'})[r.scope]||r.scope||(s.eval_epoch!=null?'评估轮次 '+epoch({phase:s.eval_phase,epoch:s.eval_epoch}):'');
-   const values=[epoch(r.latest),fixed(s.loss??s.flow_loss),pct(s.exact_match),fixed(s.morgan_fts),fixed(s.maccs_fts),
+   const values=[r.grpo?size(r.latest.step)+' 步':epoch(r.latest),fixed(s.loss??s.flow_loss),pct(s.exact_match),fixed(s.morgan_fts),fixed(s.maccs_fts),
                  pct(s.validity),...[1,5,10].map(k=>pct(s['t2m_r@'+k])),fixed(s.mu_std),s.active_dims??'—'];
    return `<tr class="${isLive?'active':''}"><td>${esc(label+name)}<span class="sub">${esc(scope)}</span></td>${values.map(v=>'<td>'+esc(v)+'</td>').join('')}</tr>`;
  }).join('')||'<tr><td colspan="12">暂无指标</td></tr>';
@@ -635,6 +703,16 @@ const groups=[
                      ['m2t_r@1','分→文 R@1',2],['m2t_r@5','分→文 R@5',4],['m2t_r@10','分→文 R@10',5]]],
  ['潜空间与优化状态',[['mu_std','μ 标准差',3],['kl_raw','原始 KL',2],['active_dims','活跃维度',0],['lr','学习率',1]]]
 ];
+const grpoGroups=[
+ ['总奖励与分项',[['reward_total','总奖励',0],['r_space','空间余弦',1],['r_tanimoto','Tanimoto',2],
+   ['r_comp','分子式',3],['r_stereo','手性',4],['r_exact','Exact',5]]],
+ ['验证集 Greedy Exact · Retention R',[['val_exact_256','验证精确率',0],['retention_exact','R 精确率',2],
+   ['val_morgan_256','验证 Morgan',1],['retention_morgan','R Morgan',3]]],
+ ['策略与优化状态',[['entropy','词元熵',1],['loss','总损失',0],['pg_loss','策略损失',3],['lr','学习率',4],['peak_vram_mb','峰值 MiB',2]]],
+ ['KL 散度',[['kl','每词元 KL',1]]],
+ ['有效组占比',[['active_group_frac','有效组占比',0],['clip_frac','裁剪占比',2],['validity','采样有效率',3]],'rate'],
+ ['验证与保留面板 · NLL',[['val_nll_256','验证 NLL',0],['retention_nll','R NLL',1],['retention_limit','R 上限',2]]]
+];
 function fmt(key,value,quality){
  if(quality)return pct(value);
  if(key.startsWith('lr'))return value.toExponential(2);
@@ -642,7 +720,7 @@ function fmt(key,value,quality){
 }
 
 function drawChart(card,group,rows,index){
- const [title,fields]=group, quality=index===1&&!selected?.verifier, health=index===2;
+ const [title,fields]=group, quality=(index===1&&!selected?.verifier)||group[2]==='rate', health=index===2;
  const series=fields.map(([key,label,c])=>{
    const points=[];
    rows.forEach((r,i)=>{if(Number.isFinite(r[key]))points.push({i,v:r[key]})});
@@ -651,7 +729,7 @@ function drawChart(card,group,rows,index){
  card.innerHTML=`<div class="between"><h3>${title}</h3></div><div class="legend"></div><div class="plot"></div>`;
  const plot=card.lastElementChild;
  if(!series.length){
-   plot.innerHTML=empty(['等待损失记录','等待验证结果','暂无潜空间或优化指标'][index]);
+   plot.innerHTML=empty(selected?.grpo?'等待训练记录':['等待损失记录','等待验证结果','暂无潜空间或优化指标'][index]);
    return;
  }
  const first=series[0];
@@ -659,7 +737,7 @@ function drawChart(card,group,rows,index){
  card.children[1].innerHTML=health?'各指标独立刻度 · 右侧为最新值':series.map(s=>`<span><i class="swatch" style="background:${s.color}"></i>${s.label}</span>`).join('');
  const W=plot.clientWidth,H=plot.clientHeight,left=health?80:46,right=W-(health?78:10),top=14,base=H-28;
  const x=i=>rows.length===1?(left+right)/2:left+(right-left)*i/(rows.length-1);
- const label=i=>rows[i].epoch!=null?epoch(rows[i]):''+(rows[i].global_step??rows[i].step??i+1);
+ const label=i=>selected?.grpo?size(rows[i].step):rows[i].epoch!=null?epoch(rows[i]):''+(rows[i].global_step??rows[i].step??i+1);
  const text=(a,b,t,anchor='end',cls='')=>`<text x="${a}" y="${b}" text-anchor="${anchor}" class="${cls}">${esc(t)}</text>`;
  const line=(a,b,c,d)=>`<path d="M${a},${b} L${c},${d}" stroke="#2a394a" stroke-dasharray="3 4"/>`;
  const range=points=>points.reduce(([lo,hi],p)=>[Math.min(lo,p.v),Math.max(hi,p.v)],[Infinity,-Infinity]);
@@ -709,7 +787,7 @@ function drawChart(card,group,rows,index){
    const data=hit.get(i);
    cursor.innerHTML=`<path d="M${x(i)} ${top}V${base}" stroke="#abc0d7" stroke-dasharray="3 3"/>`+
      data.map(p=>`<circle cx="${x(i)}" cy="${p.cy}" r="4" stroke="#101924" fill="${p.color}"/>`).join('');
-   tip.innerHTML=`<strong>${rows[i].epoch!=null?'轮次 ':'步数 '}${esc(label(i))}</strong>`+
+   tip.innerHTML=`<strong>${!selected?.grpo&&rows[i].epoch!=null?'轮次 ':'步数 '}${esc(label(i))}</strong>`+
      data.map(p=>`<div class="between" style="color:${p.color}">${p.label}<b>${p.val}</b></div>`).join('');
    tip.hidden=false;
    tip.style.left=Math.max(0,x(i)+tip.offsetWidth+12>W?x(i)-tip.offsetWidth-10:x(i)+10)+'px';
@@ -720,7 +798,7 @@ function drawChart(card,group,rows,index){
 function charts(){
  const verifierSeries=metric=>selected?.name==='m7_2_verifier'?[[metric,armLabels[selected.phase]||'当前验证器',0]]:
    [['smiles_only_'+metric,'仅 SMILES',1],['neuro_symbolic_'+metric,'RDKit 神经符号',0]];
- const config=selected?.m7key==='m7_hybrid_v4'||selected?.name==='m7_2_clean'?[
+ const config=selected?.grpo?grpoGroups:selected?.m7key==='m7_hybrid_v4'||selected?.name==='m7_2_clean'?[
    ['训练损失与验证 NLL',[['loss','总损失',0],['val_nll_256','验证 NLL',1],['retention_nll','R NLL',2]]],
    ['验证质量与保留率 · 256 条',[...groups[1][1],['retention_exact','R 精确率',4]]],
    ['训练状态',[['lr_text','文本学习率',1],['lr_dec','解码学习率',0],['peak_vram_mb','峰值 MiB',2],['label_smoothing','标签平滑',3]]]
@@ -742,6 +820,17 @@ function charts(){
 function selectRun(){
  selected=$('run').value===':live'?live:runs[$('run').value];
  const r=selected, p=r?.progress, row=p||r?.latest, info=[];
+ const host=r?.grpo?$('m8Charts'):stageFor(live?.name)==='m7_2'&&live.running?$('m72Charts'):!$('m7').hidden?$('m7Charts'):null;
+ if(host&&!host.firstChild)host.append($('trainingCharts'));
+ if(!host&&$('trainingCharts').parentElement.id)$('m5').after($('trainingCharts'));
+ if(r?.grpo){
+   info.push('采样步数 <b>'+size(row?.step)+' / '+size(r.total_steps??1500)+'</b>');
+   if(r.best_step!=null)info.push('最佳步数 <b>'+size(r.best_step)+'</b>');
+   info.push('KL 散度 <b>'+fixed(r.summary.kl)+'</b>','有效组占比 <b>'+pct(r.summary.active_group_frac)+'</b>');
+   if(row?.seconds_per_step!=null)info.push('<b>'+fixed(row.seconds_per_step,2)+'</b> 秒/步');
+   $('runInfo').innerHTML=info.join('');
+   charts();molecules(r);return;
+ }
  if(r?.hybrid){
    const broad=r.history.filter(pt=>pt.phase==='broad').at(-1);
    const deep=r.history.filter(pt=>pt.phase==='deep').at(-1);
@@ -761,7 +850,33 @@ function selectRun(){
  charts();molecules(r);
 }
 function render(snapshot){
- state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs=state.local.runs;
+ state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs={...state.local.runs,...remote?.grpo};
+ // A page reload can precede the coordinator's dashboard service restart.
+ // Derive the GRPO panels directly from JSON log rows on older daemons too.
+ for(const key of Object.keys(m8Names).filter(k=>k.startsWith('stage8_grpo_'))){
+   const current=live?.name===key&&(live.running||live.history.length||!runs[key]);
+   if(current)delete runs[key];
+   const run=current?live:runs[key];
+   if(!run)continue;
+   run.grpo=true;
+   const m=run.summary;
+   delete m.validity;
+   for(const row of run.history){
+     row.step??=row.global_step;
+     if(row.retention){
+       row.retention_exact=row.retention.val_exact_256;
+       row.retention_nll=row.retention.val_nll_256;
+       row.retention_morgan=row.retention.val_morgan_256;
+       if(row.step===0&&Number.isFinite(row.retention_nll))m.retention_limit=row.retention_nll+.15;
+       row.retention_limit=m.retention_limit;
+     }
+     for(const field of ['kl','reward_total','active_group_frac','retention_nll']){
+       if(Number.isFinite(row[field]))m[field]=row[field];
+     }
+     if(Number.isFinite(row.val_exact_256))Object.assign(m,{eval_step:row.step,exact_match:row.val_exact_256,
+       morgan_fts:row.val_morgan_256,validity:row.val_valid_256});
+   }
+ }
  // Older snapshot daemons retain raw JSON fields until their next restart.
  if(live?.name==='m7_pipeline'){
    const path=remote.logs?.find(entry=>/m7_(vae_large|align_v4|mlp_v4|hybrid_v4|eval)\.log$/.test(entry.path))?.path;
@@ -812,6 +927,7 @@ function render(snapshot){
  if(runs.m6_1)runs.m6_1.hybrid=true;
  if(runs.m7_hybrid_v4)runs.m7_hybrid_v4.hybrid=true;
  for(const r of [live,runs.m4,runs.m5_hybrid,runs.m6_1,runs.m7_hybrid_v4]) for(const point of r?.history||[]){
+   if(r.grpo)continue;
    if(point.retention){
      point.retention_exact=point.retention.val_exact_256;
      point.retention_nll=point.retention.val_nll_256;
@@ -822,12 +938,13 @@ function render(snapshot){
      if(Number.isFinite(v)){point[key]=v;if(!r.scope)r.summary[key]=v;}
    }
  }
- m72Comparison();m7Comparison();telemetry();pipeline();m6Comparison();hybridComparison();m5Comparison();comparison();
+ m8Comparison();m72Comparison();m7Comparison();telemetry();pipeline();m6Comparison();hybridComparison();m5Comparison();comparison();
  const selector=$('run'), prev=selector.value, names=Object.keys(runs);
- const options=names.map(name=>new Option('本地 · '+name,name));
- if(state.colab.enabled||live)options.unshift(new Option(hostLabel()+(state.colab.snapshot_at?' 本地快照':' 实时任务')+(live?.name?' · '+live.name:''),':live'));
+ const options=names.map(name=>new Option((remote?.grpo?.[name]?hostLabel():'本地')+' · '+(m8Names[name]||name),name));
+ if(state.colab.enabled||live)options.unshift(new Option(hostLabel()+(state.colab.snapshot_at?' 本地快照':' 实时任务')+(live?.name?' · '+(m8Names[live.name]||live.name):''),':live'));
  selector.replaceChildren(...options);
  if(manualChoice && options.some(o=>o.value===prev))selector.value=prev;
+ else if(stageFor(live?.name)==='stage8_m8_1'&&runs.stage8_grpo_tiered)selector.value='stage8_grpo_tiered';
  else if(!live?.running&&!live?.history.length&&names.length)selector.value=names.findLast(key=>runs[key].history?.length)||names.at(-1);
  selectRun();
  $('logName').textContent=remote?.active_log||'暂无远程日志';
@@ -859,7 +976,7 @@ async function update(trigger=false){
  }
 }
 $('run').onchange=()=>{manualChoice=true;selectRun()};
-$('m7Pipeline').onclick=e=>{
+$('m8Pipeline').onclick=$('m7Pipeline').onclick=e=>{
  const key=e.target.closest('[data-run]')?.dataset.run;
  if(key){$('run').value=key;$('run').onchange();}
 };

@@ -411,6 +411,100 @@ def m72_artifacts(folder, report, read, errors):
     return run
 
 
+GRPO_RUNS = ("stage8_grpo_tiered", "stage8_grpo_exact_only")
+M81 = "stage8_m8_1"
+
+
+def grpo_run(report):
+    """Rollout validity/Exact are not validation scores. Preserve the SFT step 0."""
+    rows = report.get("history")
+    points = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        step = row.get("step", row.get("global_step"))
+        if not isinstance(step, int) or step < 0:
+            continue
+        # A resumed append-only log may replay steps after the saved checkpoint.
+        while points and next(reversed(points)) >= step:
+            points.popitem()
+        points[step] = dict(row, step=step)
+    run = summarize({}, list(points.values()))
+    summary = run["summary"]
+    summary.pop("validity", None)
+    for row in run["history"]:
+        row["validity"] = number(points[row["step"]].get("validity"))
+        for key in ("reward_total", "r_space", "r_tanimoto", "r_comp", "r_stereo", "r_exact",
+                    "pg_loss", "kl", "entropy", "clip_frac", "active_group_frac", "peak_vram_mb",
+                    "elapsed", "seconds_per_step"):
+            if number(row.get(key)) is not None:
+                summary[key] = number(row[key])
+        if number(row.get("val_exact_256")) is not None:
+            summary["eval_step"] = row["step"]
+            if number(row.get("val_valid_256")) is not None:
+                summary["validity"] = number(row["val_valid_256"])
+        if number(row.get("retention_nll")) is not None and row["step"] == 0:
+            summary["retention_limit"] = row["retention_nll"] + .15
+    run.update(grpo=True, scope="val_256", total_steps=report.get("total_steps"),
+               best_step=report.get("best_step", run["latest"].get("best_step")),
+               complete=report.get("status") == "completed" or bool(report.get("complete")))
+    return run
+
+
+def m81_artifacts(folder, read, errors):
+    """Display locked scores only for matching training reports and PCDes seal."""
+    runs, digests = {}, {}
+    for name in GRPO_RUNS:
+        digest = hashlib.sha256()
+        train = read(folder / name / "metrics.json", digest)
+        if train:
+            runs[name] = grpo_run(train)
+            digests[name.removeprefix("stage8_grpo_")] = digest.hexdigest()
+    report = read(folder / M81 / "metrics.json")
+    if not report or not report.get("complete"):
+        return runs
+    seal, external = hashlib.sha256(), hashlib.sha256()
+    lock = read(folder / M81 / "weights.json", seal)
+    pcdes = read(folder / M81 / "pcdes_zeroshot.json", external)
+    rule = section(report, "production")
+    model, decoder = rule.get("model"), rule.get("decoder")
+    modes = ("tiered", "exact_only")
+    choices = ("greedy", "raw5", "raw10", "raw16", "space")
+    if (model not in modes or decoder not in choices or not lock or not pcdes
+            or section(lock, "production") != rule or section(pcdes, "production") != rule
+            or report.get("weights_sha256") != seal.hexdigest()
+            or any(section(lock, "source", "reports").get(k) != digests.get(k) or k not in digests for k in modes)
+            or not pcdes.get("complete") or pcdes.get("retuned") is not False
+            or pcdes.get("weights_sha256") != seal.hexdigest() or report.get("pcdes_sha256") != external.hexdigest()):
+        errors.append("m8_1/metrics.json: weights, training or external report mismatch")
+        return runs
+    key = f"{model}_{decoder}"
+
+    def result(row, count):
+        score = scores(row)
+        hits = score.get("exact_count")
+        if (score.get("count") != count or hits is None or not hits.is_integer()
+                or not 0 <= hits <= count or not math.isclose(score.get("exact_match", -1), hits/count, abs_tol=1e-6)):
+            raise ValueError("wrong population or exact count")
+        return dict(score, inchi_exact_count=number(row.get("inchi_exact_count")))
+
+    try:
+        val = {mode: {d: result(section(report, "val_512", "generation", f"{mode}_{d}"), 512)
+                      for d in choices} for mode in ("sft", *modes)}
+        for mode in val:
+            val[mode]["oracle"] = result(section(report, "val_512", "oracle", mode), 512)
+        locked = {split: result(section(report, split, key), n)
+                  for split, n in (("test_len256", 3273), ("test_rdkit", 3300))}
+        for split, n in (("paired_disjoint", 583), ("all_disjoint", 570)):
+            locked[split] = result(section(pcdes, split, "generation", key), n)
+    except ValueError as exc:
+        errors.append(f"m8_1/metrics.json: {exc}")
+        return runs
+    runs[M81] = dict(summarize({}, []), complete=True, production=rule, val_512=val, locked=locked,
+                     weights_sha256=seal.hexdigest(), scope="test_len256", summary=locked["test_len256"])
+    return runs
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -491,6 +585,7 @@ def load_artifacts(root):
         for key, value in metrics({"latent": diag.get("latent")}).items():
             runs["m1"]["summary"].setdefault(key, value)
     runs.update(m7_artifacts(root / "m7_1", read, errors))
+    runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
     return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2)
 
 
@@ -537,6 +632,9 @@ def parse_log(lines, phase=None):
                 continue
             if row.get("beam") and row.get("decoded"):
                 extra.update({k: number(row.get(k)) for k in ("beam", "decoded", "count")})
+                continue
+            if row.get("model") in ("sft", "tiered", "exact_only") and row.get("decoder"):
+                extra.update({k: row.get(k) for k in ("split", "model", "decoder")})
                 continue
             if row.get("run") == "stage7_m7_1":
                 hits = number(section(row, "val_512", "beam10").get("weighted"))
@@ -640,12 +738,16 @@ echo; echo __TAIL__; if [ -n "$log" ]; then tail -n 35 "$log"; fi;
 echo; echo __CHECKPOINTS__; ls -lh "$root"/checkpoints/*/* 2>/dev/null || true
 """.splitlines())
 REMOTE = ROOTS["colab"] + " " + SCAN  # Used by monitor_colab.py and colab_job.sh.
+# Two small atomic reports restore both training curves even when tmux switches
+# to evaluation or a resumed job replaces its stdout log. No held-out files.
+GRPO_SCAN = "".join(f'; echo; echo __{name}__; cat "$root/runs/{name}/metrics.json" 2>/dev/null || true'
+                    for name in GRPO_RUNS)
 
 
 def parse_remote(output):
-    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS)__\r?$", output, flags=re.M)
+    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_grpo_\w+)__\r?$", output, flags=re.M)
     sections = {key: val.strip("\r\n") for key, val in zip(parts[1::2], parts[2::2])}
-    if len(sections) != 7 or not sections["GPU"]:
+    if not all(k in sections for k in ("GPU", "TMUX", "LOGS", "ACTIVE", "ROWS", "TAIL", "CHECKPOINTS")) or not sections["GPU"]:
         raise ValueError("Incomplete SSH telemetry")
     gpu_line = sections["GPU"].splitlines()[0]
     name, util, used, total, temp, power = map(str.strip, gpu_line.split(","))
@@ -666,13 +768,23 @@ def parse_remote(output):
     run["name"] = Path(active_log).stem
     run["running"] = run["name"] in sessions or (
         "m7_pipeline" in sessions and run["name"].startswith("m7_"))
-    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log,
+    grpo = {}
+    for key in GRPO_RUNS:
+        try:
+            report = decode(sections.get(key) or "{}")
+        except ValueError:
+            continue
+        if isinstance(report, dict) and report.get("history"):
+            grpo[key] = grpo_run(report)
+    if run["name"] in GRPO_RUNS:
+        run.update(grpo.get(run["name"]) or grpo_run(run))
+    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo,
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
 def fetch_remote(snapshot=False, remote_host="colab"):
     cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-           remote_host, ROOTS[remote_host] + " " + SCAN]
+           remote_host, ROOTS[remote_host] + " " + SCAN + (GRPO_SCAN if remote_host == "a800" else "")]
     if snapshot and remote_host == "colab":
         cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
                     "timeout", "-k", "1", "15"]
@@ -699,6 +811,9 @@ def merge_snapshot(base, snap):
     if not isinstance(snap, dict):
         raise ValueError("invalid snapshot data")
     data = dict(base or {})
+    if isinstance(snap.get("grpo"), dict):
+        data["grpo"] = {k: grpo_run(v) for k, v in snap["grpo"].items()
+                        if k in GRPO_RUNS and isinstance(v, dict)}
     if isinstance(snap.get("gpu"), dict):
         data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
     for key in ("tmux", "tail", "logs", "checkpoints"):
@@ -770,6 +885,8 @@ def merge_snapshot(base, snap):
         None if "history" in report else old.get("progress"))
     run.update(name=name, progress=report.get("progress", progress),
                running=report.get("running", name in sessions))
+    if name in GRPO_RUNS:
+        run.update(grpo_run(dict(report, history=history)))
     if m7:
         if tail["progress"]:
             run["progress"] = tail["progress"]

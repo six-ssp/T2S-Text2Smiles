@@ -1,0 +1,29 @@
+# Schedule unit = one fresh group rollout (two complete optimizer passes).
+seed: 42
+replay_rows: 4591
+prompts_per_step: 32
+group_size: 8
+temperature: 0.85
+top_p: 0.95
+top_k: 0
+grpo_inner_epochs: 2
+prompt_micro_batch: 8
+clip_eps: 0.2
+kl_beta: 0.04
+adv_std_floor: 0.05
+adv_clip: 4.0
+lr_text: 3.0e-6
+lr_dec: 1.5e-5
+min_lr_fraction: 0.1
+warmup_steps: 75
+weight_decay: 0.01
+grad_clip: 1.0
+ema_decay: 0.995
+total_steps: 1500
+eval_every: 150
+save_every: 150
+log_every: 25
+retention_tolerance: 0.15
+rewards:
+  tiered: {space: 0.20, tanimoto: 0.25, comp: 0.20, stereo: 0.10, exact: 0.25}
+  exact_only: {space: 0.0, tanimoto: 0.0, comp: 0.0, stereo: 0.0, exact: 1.0}

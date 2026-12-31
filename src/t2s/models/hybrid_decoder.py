@@ -1,5 +1,6 @@
 """Stage 4: trainable chemical decoder with text and predicted latent memories."""
 from copy import deepcopy
+import math
 
 import torch
 from torch import nn
@@ -49,12 +50,88 @@ class ChemicalLatentHybridDecoder(nn.Module):
 
     def forward(self, ids, attention_mask, z_chem, prefix):
         mem, pad = self.memory(ids, attention_mask, z_chem)
+        return self._prefix_logits(mem, pad, prefix)
+
+    def _prefix_logits(self, mem, pad, prefix):
         n = prefix.size(1)
         x = self.emb_drop(self.token_emb(prefix) + self.pos_emb.weight[:n])
-        causal = torch.ones(n, n, device=ids.device, dtype=torch.bool).triu(1)
+        causal = torch.ones(n, n, device=prefix.device, dtype=torch.bool).triu(1)
         out = self.decoder(x, mem, tgt_mask=causal, tgt_key_padding_mask=prefix.eq(self.pad_id),
                            memory_key_padding_mask=pad)
         return self.lm_head(self.dec_norm(out))
+
+    def sequence_logprobs(self, ids, attention_mask, z_chem, seq):
+        """Raw policy logp, non-pad mask and entropy, all [B*G, T-1].
+
+        Pass one prompt per group and [B,G,T] rollouts to share the text graph.
+        As in forward(), call eval() to disable stochastic dropout; this does
+        not disable gradients. EOS is scored; the pads following it are not.
+        """
+        if seq.ndim not in (2, 3) or seq.size(-1) < 2 or not len(ids):
+            raise ValueError("Expected non-empty prompts and [N,T] or [B,G,T] sequences with T >= 2")
+        if seq.ndim == 3:
+            if len(seq) != len(ids) or seq.size(1) < 1:
+                raise ValueError("Expected one prompt per group")
+            seq = seq.flatten(0, 1)
+        groups, remainder = divmod(len(seq), len(ids))
+        if not groups or remainder:
+            raise ValueError("Sequence count must be a positive multiple of prompt count")
+        mem, pad = self.memory(ids, attention_mask, z_chem)
+        if groups > 1:
+            mem = mem.repeat_interleave(groups, 0)
+            pad = pad.repeat_interleave(groups, 0)
+        logits = self._prefix_logits(mem, pad, seq[:, :-1])
+        logp = logits.float().log_softmax(-1)
+        next_ids = seq[:, 1:]
+        selected = logp.gather(-1, next_ids.unsqueeze(-1)).squeeze(-1)
+        entropy = -(logp.exp() * logp).sum(-1)
+        return selected, next_ids.ne(self.pad_id), entropy
+
+    @torch.no_grad()
+    def sample_group(self, ids, attention_mask, z_chem, bos_id, eos_id, group_size=8,
+                     temperature=.85, top_p=.95, top_k=0, max_len=None, generator=None):
+        """Sample independent [B,G,T] rollouts with shared prompts and cached KV."""
+        if self.training:
+            raise RuntimeError("Call eval() before cached inference")
+        if (group_size < 1 or not math.isfinite(temperature) or temperature <= 0
+                or not 0 < top_p <= 1 or top_k < 0 or (max_len is not None and max_len < 2)):
+            raise ValueError("Invalid sampling parameters")
+        if len({self.pad_id, bos_id, eos_id}) != 3:
+            raise ValueError("BOS, EOS and PAD must be distinct")
+        mem, pad = self.memory(ids, attention_mask, z_chem)
+        mem = mem.repeat_interleave(group_size, 0)
+        visible = (~pad).repeat_interleave(group_size, 0)[:, None, None, :]
+        caches = [{} for _ in self.decoder.layers]
+        n = len(ids) * group_size
+        steps = min(max_len or self.max_len, self.max_len)
+        seq = ids.new_full((n, steps), self.pad_id)
+        seq[:, 0] = bos_id
+        done = torch.zeros(n, device=ids.device, dtype=torch.bool)
+        for i in range(1, steps):
+            x = self.token_emb(seq[:, i-1:i]) + self.pos_emb.weight[i-1]
+            for layer, cache in zip(self.decoder.layers, caches):
+                x = PerceiverChemVAE._increment(layer, x, mem, cache, None, visible)
+            logits = self.lm_head(self.dec_norm(x[:, 0])).float() / temperature
+            logits[:, self.pad_id] = -torch.inf
+            logits[:, bos_id] = -torch.inf
+            order = None
+            if top_k:
+                logits, order = logits.topk(min(top_k, logits.size(-1)-2), dim=-1)
+            elif top_p < 1:
+                logits, order = logits.sort(dim=-1, descending=True)
+            probs = logits.softmax(-1)
+            if top_p < 1:
+                # Include the token that reaches the nucleus threshold.
+                probs[:, 1:].masked_fill_(probs.cumsum(-1)[:, :-1] >= top_p, 0.)
+            choice = torch.multinomial(probs, 1, generator=generator)
+            if order is not None:
+                choice = order.gather(-1, choice)
+            token = choice.squeeze(-1).masked_fill(done, self.pad_id)
+            seq[:, i] = token
+            done |= token.eq(eos_id)
+            if done.all():
+                return seq[:, :i+1].view(len(ids), group_size, i+1)
+        return seq.view(len(ids), group_size, steps)
 
     def compute_loss(self, ids, attention_mask, z_chem, target, label_smoothing=.05):
         logits = self(ids, attention_mask, z_chem, target[:, :-1])
