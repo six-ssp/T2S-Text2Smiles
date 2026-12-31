@@ -196,7 +196,7 @@ def _checkpointing(model):
 
 
 def train_epoch(data, model, cache, batches, tokens, phase, phase_epoch, step, optim, checkpointed,
-                partial, checkpoint):
+                partial, checkpoint, *, progress=None):
     c = data.cfg["alignment"]
     opt, sched, scaler = optim
     cursor = partial.get("cursor", 0)
@@ -291,6 +291,9 @@ def train_epoch(data, model, cache, batches, tokens, phase, phase_epoch, step, o
             _checkpointing(model)
             checkpointed = True
         if i == 1 or i % 50 == 0 or i == len(batches):
+            if progress is not None:
+                progress(batch=i, batches=len(batches), global_step=step, loss=totals["loss"]/i,
+                         peak_vram_mb=peak(), seconds=time.monotonic()-start)
             print(f"phase={phase} epoch={phase_epoch} batch={i}/{len(batches)} "
                   f"loss={totals['loss']/i:.5f} peak_mib={peak():.0f} "
                   f"elapsed={time.monotonic()-start:.1f}s", flush=True)

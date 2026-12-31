@@ -620,6 +620,62 @@ def m81_artifacts(folder, read, errors):
     return runs
 
 
+M9_CORPUS, M9_VAE, M9_ALIGN = "stage9_corpus", "stage9_vae_xl", "stage9_align_v5"
+M9_FILES = {M9_CORPUS: "manifest.json", M9_VAE: "vae_metrics.json", M9_ALIGN: "align_metrics.json"}
+M9_PANELS = ("val_len256", "val_len384", "retention_m9")
+
+
+def m9_run(name, report):
+    """Use only native-384 validation for headlines; preserve the 256 and retention panels."""
+    if name == M9_CORPUS:
+        summary = {k: number(report.get(k)) for k in
+                   ("paired_count", "natural_count", "iupac_count", "unlabeled_count")}
+        overlaps = [number(section(report, "overlap", group).get(k))
+                    for group in ("paired", "unlabeled") for k in ("inchikeys", "connectivity", "cids")]
+        summary["overlaps"] = sum(overlaps) if None not in overlaps else None
+        clean = all(v == 0 for v in overlaps) and summary["paired_count"] and summary["unlabeled_count"]
+        return dict(summarize({}, []), summary=summary, complete=bool(report.get("complete") and clean),
+                    m9key=name, scope="corpus")
+
+    def point(row):
+        # Do not let generic metrics() flatten val_len256 or test over val_len384.
+        kept = {k: row[k] for k in ("epoch", "phase", "phase_epoch", "planned_epochs", "global_step",
+                                     "loss", "recon_loss", "inv_loss", "kl_raw", "active_dims", "mu_std",
+                                     "loss_base", "loss_rank", "lr", "lr_text", "lr_proj", "peak_vram_mb",
+                                     "gradient_checkpointing", "batch", "batches", "total_batches") if k in row}
+        for key in M9_PANELS:
+            panel = scores(row, key)
+            if panel:
+                kept[key] = panel
+        for field, value in metrics(section(row, "latent")).items():
+            kept.setdefault(field, value)
+        kept.update(metrics(section(row, "val_len384")))
+        return kept
+
+    rows = report.get("history")
+    epochs = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or number(row.get("epoch")) is None or row.get("run", name) != name:
+            continue
+        epochs[str(row.get("phase", "")), number(row["epoch"])] = point(row)
+    history = list(epochs.values())
+    latest = history[-1] if history else {}
+    complete = bool(report.get("training_complete") or report.get("complete"))
+    progress = {} if complete else point(section(report, "progress"))
+    if progress:
+        progress["total_batches"] = progress.get("total_batches", progress.get("batches"))
+    summary, panels = {}, {}
+    for row in [*history, point(report), progress]:
+        panels.update({key: row[key] for key in M9_PANELS if key in row})
+        summary.update({k: v for k, v in row.items() if k not in M9_PANELS and number(v) is not None})
+    alignment = section(report, "config", "alignment") if name == M9_ALIGN else {}
+    return dict(m9key=name, history=history, latest=latest, summary=summary, panels=panels, samples=[],
+                backbone=alignment.get("text_model_name"), revision=alignment.get("text_model_revision"),
+                complete=complete, scope="val_len384", phase=(progress or latest).get("phase"),
+                progress=progress or None, planned_epochs=(progress or latest).get("planned_epochs"),
+                best_epoch=report.get("best_epoch") or section(report, "winner").get("epoch"))
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -702,6 +758,10 @@ def load_artifacts(root):
     runs.update(m7_artifacts(root / "m7_1", read, errors))
     runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
     runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
+    for stage, file in M9_FILES.items():
+        report = read(root / "m9_1" / file)
+        if report:
+            runs[stage] = m9_run(stage, report)
     return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2)
 
 
@@ -714,7 +774,7 @@ PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
 def parse_log(lines, phase=None):
     """Keep phase-local epoch numbering; separate partial batches from history."""
     history, final, extra = [], {}, {}
-    progress = planned = held_out = None
+    progress = planned = held_out = m9key = None
     for line in lines.splitlines() if isinstance(lines, str) else lines:
         line = line.strip()
         if line.startswith("{"):
@@ -723,6 +783,14 @@ def parse_log(lines, phase=None):
             except ValueError:
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
+                continue
+            # The m9_1 tmux session runs both trainers sequentially.
+            if row.get("run") in (*M9_FILES, "stage9_m9_1") and row["run"] != m9key:
+                m9key = row["run"]
+                history, final, extra = [], {}, {}
+                phase = planned = progress = None
+            if m9key == M9_CORPUS and "paired_count" in row:
+                final = row
                 continue
             # m82_suite appends the SFT diagnostic, both folds, RPO and evaluation
             # to one log. A stale validation decoder must not mask fold mining.
@@ -811,13 +879,24 @@ def parse_log(lines, phase=None):
             planned = int(header[2]) if header[2] else None
         batch = PROGRESS.search(line)
         if batch:
+            # The shared alignment loop prints phase-local text after a richer
+            # JSON event containing the global epoch and optimizer step.
+            if (m9key == M9_ALIGN and progress and progress.get("run") == m9key
+                    and progress.get("batch") == int(batch[2])):
+                continue
             label = HYBRID_PHASE.search(line)
             if label and label[1] != phase:
                 phase, planned = label[1], None
             progress = {k: number(v) for k, v in FIELD.findall(line)}
             progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
                             phase=phase)
+    if m9key == M9_CORPUS:
+        return dict(m9_run(m9key, final), phase=final.get("phase"), planned_epochs=None, progress=None)
+    if m9key in (M9_VAE, M9_ALIGN):
+        return m9_run(m9key, dict(final, history=history, progress=progress))
     run = dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
+    if m9key:
+        run["m9key"] = m9key
     if held_out:
         run["held_out"] = held_out
     run["summary"].update(extra)
@@ -957,8 +1036,43 @@ def m82_remote(sections, run):
     return stages
 
 
+M9_SCAN = '; echo; echo __M9_FREE__; df -B1 --output=avail "$root" | tail -1'
+M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{key}/{file}" 2>/dev/null || true'
+                   for key, file in ((M9_CORPUS, "manifest.json"), (M9_VAE, "metrics.json"),
+                                     (M9_ALIGN, "metrics.json")))
+
+
+def m9_remote(sections, run):
+    stages = {}
+    for key in M9_FILES:
+        try:
+            report = decode(sections.get(key) or "{}")
+        except ValueError:
+            continue
+        if isinstance(report, dict) and report:
+            stages[key] = m9_run(key, report)
+    job = run["name"]
+    key = run.get("m9key", re.sub("^m9_", "stage9_", job))
+    if key not in M9_FILES:
+        return stages
+    log = run if run.get("m9key") == key else m9_run(key, run)
+    saved = stages.get(key)
+    if not saved:
+        run.update(log)
+    else:
+        # A resumed trainer may start a new log. Keep completed epochs from
+        # its atomic report and use stdout only for fresher batch telemetry.
+        progress = log.get("progress")
+        if (not saved["complete"] and progress and
+                (number(progress.get("global_step")) or 0) > (number(saved["summary"].get("global_step")) or 0)):
+            saved.update(progress=progress, phase=progress.get("phase"), planned_epochs=progress.get("planned_epochs"))
+            saved["summary"].update(metrics(progress))
+        run.update(saved)
+    return stages
+
+
 def parse_remote(output):
-    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_(?:grpo|2)_\w+|M82_(?:DIAG|CURSOR|LOCK|SEAL|VAL))__\r?$",
+    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_(?:grpo|2)_\w+|M82_(?:DIAG|CURSOR|LOCK|SEAL|VAL)|stage9_\w+|M9_FREE)__\r?$",
                      output, flags=re.M)
     sections = {key: val.strip("\r\n") for key, val in zip(parts[1::2], parts[2::2])}
     if not all(k in sections for k in ("GPU", "TMUX", "LOGS", "ACTIVE", "ROWS", "TAIL", "CHECKPOINTS")) or not sections["GPU"]:
@@ -976,9 +1090,10 @@ def parse_remote(output):
     run = parse_log(sections["ROWS"])
     tail = sections["TAIL"].splitlines()
     # grep and tail overlap: only use the latter to recover an unfinished batch.
-    run["progress"] = parse_log(tail, run["phase"])["progress"]
-    if run["progress"] and run["progress"]["phase"] != run["phase"]:
-        run.update(phase=run["progress"]["phase"], planned_epochs=None)
+    if tail:
+        run["progress"] = parse_log(tail, run["phase"])["progress"]
+    if run["progress"] and run["progress"].get("phase") != run["phase"]:
+        run.update(phase=run["progress"].get("phase"), planned_epochs=None)
     run["name"] = Path(active_log).stem
     run["running"] = run["name"] in sessions or (
         "m7_pipeline" in sessions and run["name"].startswith("m7_"))
@@ -993,13 +1108,15 @@ def parse_remote(output):
     if run["name"] in GRPO_RUNS:
         run.update(grpo.get(run["name"]) or grpo_run(run))
     m82 = m82_remote(sections, run)
+    m9 = m9_remote(sections, run)
     return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo, m82=m82,
+                m9=m9, free_bytes=number(sections.get("M9_FREE")),
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
 def fetch_remote(snapshot=False, remote_host="colab"):
     cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-           remote_host, ROOTS[remote_host] + " " + SCAN + (GRPO_SCAN + M82_SCAN if remote_host == "a800" else "")]
+           remote_host, ROOTS[remote_host] + " " + SCAN + (GRPO_SCAN + M82_SCAN + M9_SCAN if remote_host == "a800" else "")]
     if snapshot and remote_host == "colab":
         cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
                     "timeout", "-k", "1", "15"]
@@ -1032,6 +1149,9 @@ def merge_snapshot(base, snap):
     if isinstance(snap.get("m82"), dict):
         data["m82"] = {k: v for k, v in snap["m82"].items()
                        if k in (*M82_TRAIN, M82) and isinstance(v, dict)}
+    if isinstance(snap.get("m9"), dict):
+        data["m9"] = {k: v for k, v in snap["m9"].items() if k in M9_FILES and isinstance(v, dict)}
+        data["free_bytes"] = number(snap.get("free_bytes"))
     if isinstance(snap.get("gpu"), dict):
         data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
     for key in ("tmux", "tail", "logs", "checkpoints"):
@@ -1113,6 +1233,9 @@ def merge_snapshot(base, snap):
                                    if k in ("beam", "decoded", "count")})
     elif key == M82:
         run.update(m82key=key, summary=section(report, "summary"))
+    if report.get("m9key") in (*M9_FILES, "stage9_m9_1"):
+        # Already normalized by parse_remote; do not flatten 256 over 384.
+        run.update(report)
     if m7:
         if tail["progress"]:
             run["progress"] = tail["progress"]
