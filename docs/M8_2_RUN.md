@@ -133,6 +133,23 @@ earlier milestones evaluated these populations; this is not a new blind test.
 
 ## Commands, recovery and storage
 
+### Source identity
+
+The staged launch began before the implementation commit was recorded.
+The SFT tmux wrapper therefore exported `T2S_REVISION=9af0b03`, whereas
+the downstream suite exported `0336d18`. The former is a launcher label,
+not a reproducible checkout of M8-2. The four files hashed in the running
+SFT report match [the implementation commit](https://github.com/six-ssp/T2S-Text2Smiles/commit/0336d189e360c78b95ded6860d08c3d96b48de26):
+
+| SFT dependency | SHA-256 |
+|:--|:--|
+| `src/t2s/models/dual_space_generator.py` | `b19bfcf81fc5ee4b37ec84fd0f23f57607384df45f47430ec65e722718bb0e88` |
+| `src/t2s/models/hybrid_decoder.py` | `560e26f9933503558272e1167a98100dd9b602a02de2c9390363346bef0d7aa8` |
+| `scripts/train_m8_2.py` | `2081e56038928770da79c2321f30b758945f14f72069d8a0f9f705a05a2b8797` |
+| `configs/m8_2.yaml` | `83d9ba4d6bee2a1b3cae7d785df96a8c9dd2feb54837477171e7e3edce24906a` |
+
+### Reproduction on a fresh workspace
+
 Operate from the Windows repository. Keep TEMP/TMP on E: and add
 `.venv\m0`, `src`, `scripts` and the repository to PYTHONPATH. Run
 `python -m pytest -q --basetemp="E:\project\T2S-Text2Smiles\.pytest_tmp"`
@@ -151,13 +168,22 @@ bash scripts/pull_m8_2.sh
 For the staged launch used here, start `m82_enum`, `m82_sft` and
 `m82_pytest` via the same tmux launcher with `HF_HUB_OFFLINE=1`. Start
 `m82_suite` with `bash scripts/m8_2_run.sh after-sft` to gate the
-remaining stages on all three successful exit files. The Python workers
+remaining stages on all three successful exit files. The gated sequence
+is `m82_diagnostic` → `m82_oof` → `m82_rpo` → `m82_lock` → `m82_final`.
+The wrapper supplies the exact digest written by the lock to `--final`.
+The Python workers
 use architecture-gated BF16/TF32 on A800, not T4. The VM advertises 112
 logical CPUs but its CFS quota is 14 cores. Check `$WORK_ROOT/logs/m82_*.exit`
 and the matching logs on interruption. Resume an interrupted trainer with
 `--auto-resume` or `--resume <latest.pt>`. Atomic rolling states include
 optimizer, scheduler, scaler, policy, EMA, epoch, step, config and best
 metric. The Broad cursor also includes the partial-batch reduction and RNG.
+
+An SSH disconnect is **not** a failed run. Reconnect and check tmux, the
+exit files and live steps before taking any recovery action. The 15 GiB
+free-space floor excludes transient writes: allow 19 GiB before a new best
+or an RPO evaluation, 18 GiB before a rolling save and 17 GiB before
+evaluation decoding.
 
 Resume a sealed evaluation **only with its existing SHA**. Completed reports
 reject re-execution. Never delete a lock, change a rule or regenerate a
@@ -167,3 +193,128 @@ Keep all historical checkpoints: the M8-1 local archive binds best EMAs,
 not rolling states. The verified export is restricted to final EMAs, reports,
 index manifest and seals under `E:\t2s_artifacts\m8_2`. No datasets,
 training pairs, prediction banks or rolling states are transferred.
+
+## A800 run record · 31 December 2026
+
+### Recovery and selection
+
+The first SFT session ended during Broad epoch 8. SSH access returned
+with no tmux server, no training or suite processes, an idle A800 and
+both locks free. The stale exit files still said `running`. The interrupted
+logs and metrics were copied to `logs/pre_resume_18344/` on the A800 and
+hash-checked before resuming. The saved source matched the running report,
+and the Broad leader matched its recorded digest. Both resumed wrappers
+used `0336d18`. SFT restored step **18,344** (batch 1,600 of epoch 8);
+the last log had reached 18,944. Replaying 600 steps did not add updates
+to the training schedule. Across six common log points the absolute
+difference in cumulative mean loss was at most 0.000011; this was not a
+bit-identical replay. The suite waited for SFT and reused the completed
+enumeration and tests.
+
+The table shows all validation checks. Exact is a count out of 256;
+Morgan is bit similarity. Validation and retention (R) NLL are token
+averages. The last four columns are training summaries, not validation
+scores: SFT epochs or RPO half epochs, excluding the separate RPO replay
+losses. CE uses label smoothing until Deep epoch 35; the drop in CE
+during cooldown is not a like-for-like improvement. RPO CE denotes
+positive sequence NLL. A dash indicates a metric not collected.
+
+| Phase | Epoch | Step | Exact | Morgan | Val NLL | R NLL | CE | Anchor | Bridge cosine | Preference |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Broad | 2 | 4,784 | 11 | 0.42339 | 0.38663 | 0.48012 | 1.13954 | 0.48503 | 0.80419 | — |
+| Broad | 5 | 11,960 | 25 | 0.52573 | 0.29998 | 0.37169 | 0.97429 | 0.42992 | 0.84364 | — |
+| Broad | 8 | 19,136 | 38 | 0.59365 | 0.26257 | 0.31964 | 0.88508 | 0.39905 | 0.86550 | — |
+| Broad | 10 | 23,920 | 48 | 0.60271 | 0.25339 | 0.30425 | 0.85420 | 0.38909 | 0.87255 | — |
+| Deep | 1 | 24,161 | 49 | 0.60249 | 0.25283 | — | 0.77668 | 0.30481 | 0.94727 | — |
+| Deep | 5 | 25,125 | 55 | 0.62441 | 0.24166 | — | 0.77544 | 0.30682 | 0.94427 | — |
+| Deep | 10 | 26,330 | 54 | 0.63744 | 0.23180 | 0.31858 | 0.75356 | 0.28987 | 0.95111 | — |
+| Deep | 15 | 27,535 | 67 | 0.64203 | 0.23188 | — | 0.73007 | 0.27936 | 0.95466 | — |
+| Deep | 20 | 28,740 | 71 | 0.66303 | 0.23122 | 0.33085 | 0.70411 | 0.26840 | 0.95941 | — |
+| Deep | 25 | 29,945 | 72 | 0.66396 | 0.23467 | — | 0.68397 | 0.25971 | 0.96265 | — |
+| Deep | 30 | 31,150 | 69 | 0.66727 | 0.24207 | 0.33088 | 0.67397 | 0.25379 | 0.96486 | — |
+| Deep | 34 | 32,114 | 73 | 0.66666 | 0.24747 | 0.33106 | 0.66704 | 0.25011 | 0.96632 | — |
+| Deep | 37 | 32,837 | 72 | 0.66812 | 0.23340 | — | 0.18688 | 0.24944 | 0.96673 | — |
+| Deep | 40 | 33,560 | 75 | 0.68271 | 0.23672 | 0.30812 | 0.18294 | 0.24827 | 0.96723 | — |
+| RPO | 0 | 0 | 75 | 0.68271 | 0.23672 | 0.30812 | — | — | — | — |
+| RPO | 0.5 | 481 | 53 | 0.54131 | 0.59470 | 0.33120 | 0.08999 | 0.22124 | 0.97515 | 0.47840 |
+| RPO | 1 | 963 | 49 | 0.53030 | 0.70871 | 0.32539 | 0.12272 | 0.22073 | 0.97458 | 0.32350 |
+| RPO | 1.5 | 1,444 | 47 | 0.52732 | 0.79500 | 0.32284 | 0.10813 | 0.21987 | 0.97486 | 0.22174 |
+| RPO | 2 | 1,926 | 52 | 0.53502 | 0.84383 | 0.32171 | 0.10284 | 0.21908 | 0.97586 | 0.20535 |
+| RPO | 2.5 | 2,407 | 55 | 0.53478 | 0.90570 | 0.32139 | 0.08416 | 0.22028 | 0.97549 | 0.15890 |
+| RPO | 3 | 2,889 | 56 | 0.53569 | 0.92965 | 0.32054 | 0.08033 | 0.21591 | 0.97636 | 0.15115 |
+
+Broad epoch **10** and Deep epoch **40** won their respective comparisons.
+Deep used 4,619 external prompts per epoch, and RPO used 9,235 per epoch.
+The selected SFT reached 75/256. All six post-update RPO checkpoints
+satisfied the R NLL limit of 0.45812, but the best of them reached only
+56/256. The preference loss decreased while validation NLL rose from
+0.23672 to 0.92965. The R guard did not detect this loss of ChEBI
+accuracy. **Step zero was selected on Exact, not forced by the guard.**
+Consequently the sealed RPO column is the initialization, not a test
+score for any preference-updated model.
+
+### Deep-only cross-fitting
+
+| Held fold | Update prompts | Steps | Held prompts | Two pairs | One pair | No pairs | Pairs |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| A | 12,995 | 2,160 | 13,179 | 13,172 | 7 | 0 | 26,351 |
+| B | 13,179 | 2,196 | 12,995 | 12,989 | 5 | 1 | 25,983 |
+
+Of the 52,334 pairs, 52,307 (99.9484%) used a wrong OOF beam. The
+remaining 27 arose from 25 stereo edits, one element change and one
+chain edit. Mean negative reward was 0.493967; mean floored margin
+was 0.470217. Both folds reported zero train–held identity overlap
+in Deep and zero protected overlap in the accepted pairs. The miner
+verified pair SHA-256
+`7ae99de9a36f96a393e10694ee0a05595f064f30c3b61a174e7cc1c4bfa65871`
+and the fold evidence before pruning just the two OOF rolling states.
+The pair file and search banks were not exported.
+
+### Validation seal
+
+The post-SFT diagnostic SHA-256 was
+`3d367ef73619c7b53a425eeedd9fa903df65730640b45ff79077019fb6ee6edb`;
+the validation report SHA-256 was
+`a400f11436cf29a02d3d7976db119c4c5bb8d08b63422a7b95b6f7379237db63`.
+At 09:23:42 UTC the suite sealed `weights.json` as
+`d209de2be316d2ba3279392b94dc0d2da8ad594b345f2398d7e4244277747514`.
+It passed that digest to the single final invocation at 09:23:45 UTC.
+SFT canonical B10 won the pure track on Morgan after tying B16 on
+Exact. Space used 0.25 × normalized LM + 1 × v4 cosine. The separate
+RDKit rule reused those coefficients and a verifier weight of 0.05
+with zero consensus weight. The 192 hits recorded inside the inherited
+verifier rule describe M7-2, not M8-2: the latter scored 186/512.
+
+### Completed evaluation and independent checks
+
+The staged enumeration, initial tests, resumed SFT, diagnostic, OOF,
+RPO, validation lock, final evaluation and suite wrapper all exited 0.
+There was one invocation of `--final`. The scoring loop took 3,694.95 s
+excluding startup. The [metric tables](M8_2_METRICS.md) use both
+ChEBI denominators from the same trace and both PCDes denominators
+from a second trace; the eight probes have their own trace.
+
+- `bash scripts/pull_m8_2.sh` exited 0. Both remote inventories matched,
+  and a separate local `sha256sum -c SHA256SUMS` verified **25/25** files.
+  The [file digests](M8_2_METRICS.md#verified-files) include both EMA
+  exports, the training reports, validation lock and evaluation reports.
+  No additional pruning was necessary: the A800 volume had **22.09 GiB**
+  free after the regression run. The historical archives were untouched.
+- Loading both exports on CPU with `weights_only=True` confirmed the
+  same 409 model-state keys and equal dtypes and values for all
+  153,539,101 entries. The files have different hashes because their
+  checkpoint metadata differ (SFT step 33,560 versus RPO step 0).
+- Every one of the 238 paired hit differences equaled rescues minus
+  regressions. Recomputing the two-sided binomial p-values from the
+  discordant counts with SciPy agreed within 2 × 10⁻¹⁵.
+- Final regressions: **282 passed on Windows** (128.25 s; dedicated
+  `.pytest_tmp` removed) and **282 on A800** (80.44 s). The dashboard
+  loader read all 50 SFT, 18 + 18 fold and seven RPO history entries
+  and all 18 validation rows without errors. A Node rendering check
+  using the pulled reports verified the Simplified Chinese labels,
+  step-zero notice and three locked tracks without starting another
+  server or stopping the existing one.
+
+To check an archive again, use the checksum command above, not a new
+evaluation. A Git revert of the reporting commit restores the previous
+dashboard and documentation without changing any checkpoint or seal.

@@ -1,5 +1,124 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M8-2 · Dual-space generation
+
+**The generator used its learned molecular memory, but none of the
+preference-updated checkpoints beat its initialization.** Validation
+selected canonical SFT Beam-10 for production. It recovered 1,068 of
+3,273 ChEBI structures, five fewer than the M8-1 pure rule. The separate
+RDKit verifier recovered 1,146, one more than the M7-2 RDKit ensemble.
+Neither difference establishes an Exact improvement.
+
+[Run record and checkpoint selection](M8_2_RUN.md#a800-run-record--31-december-2026) ·
+[Complete metric tables](M8_2_METRICS.md) ·
+[Paired comparisons](M8_2_METRICS.md#paired-inference)
+
+### Training and validation
+
+The two training pools contained 26,174 length-eligible clean ChEBI
+rows and 280,000 audited external pairs. Neither pool shared a protected
+InChIKey with validation, test, PCDes or retention. Enumeration yielded
+309,252 and 837,340 alternate spellings, respectively. The decoder
+learned both spelling modes, while the teacher always encoded the
+canonical reference and only when it fit the frozen 256-token VAE.
+
+Two folds produced 52,334 preferences for 26,173 prompts. Cross-fitting
+applied only to Deep updates: the shared Broad parent had seen both
+halves. Of the negatives, 52,307 came from Beam-16 and 27 from typed
+edits. The six preference-updated checkpoints scored **53, 49, 47, 52,
+55 and 56** on canonical greedy val_256, below **75** at step zero.
+All six passed the retention NLL guard. The RPO export therefore contains
+the SFT model, not the final updated policy. Its matching validation and
+test scores are a consequence of selection, not independent replication.
+
+| val_512 decision or diagnostic | SFT Exact | Selected RPO Exact | SFT bit Morgan |
+|:--|--:|--:|--:|
+| Canonical greedy, bridge enabled | 165 | 165 | .69321 |
+| Canonical greedy, bridge dropped | 153 | — | .68713 |
+| **Canonical B10, production** | **177** | **177** | **.72832** |
+| Canonical B16, bridge enabled | 177 | 177 | .72812 |
+| Canonical B16, bridge dropped | 170 | — | .72390 |
+| Augmented B16 | 138 | 138 | .66923 |
+| Multi-root, canonical B10 + augmented B10 | 175 | 175 | .72497 |
+| Length-scaled multi-root, diagnostic only | 155 | 155 | .71373 |
+| Canonical B16 + frozen cosine | 186 | 186 | .74175 |
+| Canonical B16 + frozen RDKit verifier | 186 | 186 | .73714 |
+| Canonical Oracle@16 | 316 | 316 | .84648 |
+
+The null-slot ablation cost 12 greedy hits and seven B16 hits. It tests
+reliance on the trained bridge, not the causal effect of anchor training.
+Likewise the spelling comparison does not isolate the training benefit
+of enumeration. B10 beat B16 on the Morgan tie-break. Graph probability
+marginalization finished two hits behind B10. Neither diagnostic nor
+oracle was eligible to replace a selected rule.
+
+### One sealed evaluation
+
+The SHA-256 lock
+`d209de2be316d2ba3279392b94dc0d2da8ad594b345f2398d7e4244277747514`
+was written before the held-out invocation. Counts below require matching
+canonical isomeric SMILES. InChI counts are separate. All three locked
+rules produced valid molecules for all 3,300 ChEBI prompts.
+`test_previously_seen: true` reflects earlier use of the benchmarks.
+
+| Rule | Exact / 3,273 | Exact / 3,300 | InChI on both | Morgan 3,273 / 3,300 | FCD 3,273 / 3,300 |
+|:--|--:|--:|--:|--:|--:|
+| Pure B10 | 1,068 (32.63%) | 1,068 (32.36%) | 1,082 | .71542 / .71438 | .36462 / .36270 |
+| Dual-space B16 | 1,056 (32.26%) | 1,056 (32.00%) | 1,069 | .72623 / .72516 | .32100 / .32012 |
+| Optional RDKit B16 | 1,146 (35.01%) | 1,146 (34.73%) | 1,160 | .73559 / .73445 | .29097 / .29092 |
+
+The canonical B16 bank contained 1,949 exact structures on both panels.
+On 3,273 rows, greedy, raw B16, augmented B16 and multi-root recovered
+1,012, 1,068, 832 and 1,078 respectively. Multi-root's ten-hit advantage
+over B10 on test does not change the validation choice. Cosine ranking
+improved Morgan and FCD relative to raw B16 but lost 12 exact matches.
+
+Extending the length screen recovered 17 references (3,273 → 3,290).
+The generator decoded **all 3,300** descriptions regardless of reference
+eligibility. The extra 27 contributed no Exact hits but had mean bit
+Morgan .58810 under B10. Historical baselines instead have 27 blank
+predictions at the original indices, so the full-panel comparison also
+measures coverage.
+
+### Matched uncertainty and transfer
+
+Deltas are percentage points on 3,273 ordered pairs. Intervals use 10,000
+normalized-caption cluster bootstrap draws. The p-values are two-sided
+exact McNemar tests, unadjusted for multiple comparisons. They do not
+quantify between-seed variation.
+
+| M8-2 minus archive | Wins / losses | Δ Exact [95% CI] | p |
+|:--|--:|--:|--:|
+| Greedy − M7-2 greedy | 255 / 278 | −0.703 [−2.078, +0.642] | .340635 |
+| Greedy − M8-1 tiered greedy | 251 / 287 | −1.100 [−2.475, +0.275] | .131233 |
+| B16 − M7-2 B16 | 273 / 275 | −0.061 [−1.467, +1.314] | .965932 |
+| B10 − M8-1 tiered B10 | 270 / 275 | −0.153 [−1.528, +1.222] | .863976 |
+| Dual-space − M7-2 control | 244 / 281 | −1.130 [−2.475, +0.244] | .116058 |
+| Dual-space − M8-1 exact-only space | 249 / 288 | −1.192 [−2.566, +0.183] | .100953 |
+| RDKit − M7-2 single RDKit | 270 / 250 | +0.611 [−0.733, +1.986] | .404752 |
+| RDKit − M7-2 dual RDKit | 248 / 247 | +0.031 [−1.314, +1.375] | 1 |
+
+The verifier's bit Morgan difference from M7-2 single RDKit was
++0.00779 [+0.00058, +0.01504], versus +0.00066 [−0.00648, +0.00778] against
+dual RDKit. The latter comparison illustrates why a one-hit lead should
+not be interpreted as a new performance threshold.
+
+Each locked rule solved **5/8 probes**: fluorobenzene, 3-fluoropyridine,
+aspirin, methyl beta-D-glucoside and palmitic acid. L-serine, beta-lactam
+and caffeine were absent from canonical B16. Multi-root added L-serine
+(6/8). No rule was retuned for PCDes:
+
+| Locked rule | Exact / 583 | Exact / 570 | Strict bit Morgan | Strict FCD |
+|:--|--:|--:|--:|--:|
+| Pure B10 | 29 (4.97%) | 29 (5.09%) | .41143 | 4.27159 |
+| Dual-space | 31 (5.32%) | 31 (5.44%) | .41399 | 4.17888 |
+| Optional RDKit | 32 (5.49%) | 32 (5.61%) | .41203 | 4.09626 |
+
+Oracle@16 recovered 83/583 and 82/570. The highest PCDes hit count
+among the prespecified ablations, 33 on both panels for augmented B16,
+did not authorize reselection. The frozen v4 text-to-molecule R@1/5/10
+was 37.37/65.44/74.74% on the strict subset.
+
 ## M8-1 · Matched policy optimization
 
 **The 35% pure-generation target was not reached.** Tiered GRPO activated

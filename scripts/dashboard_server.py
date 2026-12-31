@@ -496,7 +496,12 @@ def m82_artifacts(folder, read, errors):
                        or section(lock, "source", "reports").get(k) != digests[name] for k, name in modes.items())):
             raise ValueError("weights, training, validation or external report mismatch")
         pure = ("greedy", "raw10", "raw16", "aug16", "marginal")
-        keys = {mode+"_"+decoder for mode in modes for decoder in (*pure, "space")}
+        decoders = [*pure, "space"]
+        if lock.get("rdkit_ceiling"):
+            decoders.append("rdkit")
+        if "sft_marginal_scaled" in section(val, "generation"):
+            decoders.append("marginal_scaled")  # diagnostic only, not a production candidate
+        keys = {mode+"_"+decoder for mode in modes for decoder in decoders}
         keys.update(("sft_dropped_greedy", "sft_dropped_raw16"))
         panel = {k: result(section(val, "generation", k), 512) for k in sorted(keys)}
         locked = {}
@@ -505,7 +510,7 @@ def m82_artifacts(folder, read, errors):
             if track == "rdkit_ceiling" and not rule:
                 continue
             if (rule.get("model") not in modes or rule.get("decoder") not in choices
-                    or section(report, track) != rule):
+                    or section(report, track) != rule or section(external, track) != rule):
                 raise ValueError("invalid locked track")
             key = rule["model"] + "_" + rule["decoder"]
             held = {split: result(section(report, split, key), n)
@@ -719,6 +724,11 @@ def parse_log(lines, phase=None):
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
                 continue
+            # m82_suite appends the SFT diagnostic, both folds, RPO and evaluation
+            # to one log. A stale validation decoder must not mask fold mining.
+            if row.get("run") in M82_TRAIN:
+                for field in ("split", "decoder", "beam", "decoded", "count"):
+                    extra.pop(field, None)
             if row.get("held_out") in ("A", "B") and row.get("held_out") != held_out:
                 held_out = row["held_out"]
                 for field in ("beam", "decoded", "count"):
@@ -868,13 +878,16 @@ if [ -s "$d/diagnostic.json" ] && [ -s "$d/diagnostic.sha256" ] &&
    [ "$(sha256sum "$d/diagnostic.json" | cut -d' ' -f1)" = "$(cat "$d/diagnostic.sha256")" ]; then
   cat "$d/diagnostic.json";
 fi;
-echo; echo __M82_CURSOR__;
 if [ -s "$d/weights.json" ] && [ -s "$d/weights.lock.sha256" ] &&
    [ "$(sha256sum "$d/weights.json" | cut -d' ' -f1)" = "$(cat "$d/weights.lock.sha256")" ]; then
+  echo; echo __M82_SEAL__; cat "$d/weights.lock.sha256";
+  echo; echo __M82_LOCK__; cat "$d/weights.json";
+  echo; echo __M82_VAL__; cat "$d/validation.json" 2>/dev/null || true;
   cursor=$(ls -t "$d"/*.progress.json 2>/dev/null | head -1);
 else
   cursor=$(ls -t "$d"/val_*.progress.json 2>/dev/null | head -1);
 fi;
+echo; echo __M82_CURSOR__;
 if [ -n "$cursor" ]; then cat "$cursor"; fi
 """.splitlines())
 
@@ -892,17 +905,33 @@ def m82_remote(sections, run):
         report = read(name)
         if report:
             stages[name] = m82_run(report, name)
+
+    # parse_remote strips line endings; training and validation JSON writers
+    # terminate each atomic report with one LF. Only publish a matched lock.
+    def digest(key):
+        return hashlib.sha256((sections.get(key, "") + "\n").encode()).hexdigest()
+
     diag = section(read("M82_DIAG"), "generation")
+    seal, lock = sections.get("M82_SEAL"), read("M82_LOCK")
+    if (seal and seal == digest("M82_LOCK") and lock.get("validation_sha256") == digest("M82_VAL")
+            and all(stages.get(name, {}).get("complete")
+                    and section(lock, "source", "reports").get(k) == digest(name)
+                    for k, name in (("sft", M82_SFT), ("rpo", M82_RPO)))):
+        diag = section(read("M82_VAL"), "generation")
+    else:
+        seal = None
     cursor = read("M82_CURSOR")
     setup, parts = section(cursor, "setup"), cursor.get("parts")
     identity = section(setup, "identity")
     progress = {}
-    if isinstance(parts, list) and parts and isinstance(parts[-1], dict):
+    authorized = identity.get("split") == "val" or (seal and identity.get("lock") == seal)
+    if authorized and isinstance(parts, list) and parts and isinstance(parts[-1], dict):
         progress = dict(split=identity.get("split"), decoder=identity.get("key"),
                         decoded=number(parts[-1].get("end")), count=number(setup.get("count")))
     if diag or progress:
         panel = {k: scores(v) for k, v in diag.items() if isinstance(v, dict) and v.get("count") == 512}
-        stages[M82] = dict(summarize({}, []), val_512=panel, summary=progress, complete=False)
+        stages[M82] = dict(summarize({}, []), val_512=panel, summary=progress,
+                           weights_sha256=seal, complete=False)
 
     job = run["name"]
     if not (job.startswith("m82_") or job in (*M82_TRAIN, M82)):
@@ -910,13 +939,16 @@ def m82_remote(sections, run):
     key = {"m82_sft": M82_SFT, "m82_rpo": M82_RPO}.get(job, job)
     if key not in M82_TRAIN:
         fallback = run["latest"].get("run")
-        if fallback not in M82_TRAIN or run["summary"].get("decoder") or job == M82:
+        if fallback not in M82_TRAIN or run["summary"].get("decoder") or job == M82 or seal:
             fallback = M82
         key = next((k for k in M82_TRAIN if k in stages and not stages[k]["complete"]),
                    fallback if job != "m82_enum" else job)
     run["m82key"] = key
     if key in M82_TRAIN:
+        summary = run["summary"]
         run.update(stages.get(key) or m82_run(run, key))
+        if "_oof_" in key and summary.get("beam") and summary.get("decoded"):
+            run["summary"].update({k: summary[k] for k in ("beam", "decoded", "count")})
     elif key == M82:
         summary = run["summary"]
         run.update(stages.get(key) or summarize({}, []))
@@ -926,7 +958,7 @@ def m82_remote(sections, run):
 
 
 def parse_remote(output):
-    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_(?:grpo|2)_\w+|M82_DIAG|M82_CURSOR)__\r?$",
+    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_(?:grpo|2)_\w+|M82_(?:DIAG|CURSOR|LOCK|SEAL|VAL))__\r?$",
                      output, flags=re.M)
     sections = {key: val.strip("\r\n") for key, val in zip(parts[1::2], parts[2::2])}
     if not all(k in sections for k in ("GPU", "TMUX", "LOGS", "ACTIVE", "ROWS", "TAIL", "CHECKPOINTS")) or not sections["GPU"]:
@@ -1076,6 +1108,9 @@ def merge_snapshot(base, snap):
     key = report.get("m82key", name)
     if key in M82_TRAIN:
         run.update(m82_run(dict(report, history=history), key), m82key=key)
+        if "_oof_" in key:
+            run["summary"].update({k: number(v) for k, v in section(report, "summary").items()
+                                   if k in ("beam", "decoded", "count")})
     elif key == M82:
         run.update(m82key=key, summary=section(report, "summary"))
     if m7:

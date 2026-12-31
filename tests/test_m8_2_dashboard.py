@@ -11,7 +11,7 @@ from scripts import dashboard_server as dash
 
 
 def remote(name, reports, lines=()):
-    markers = "".join(f"__{k}__\n{json.dumps(v)}\n" for k, v in reports.items())
+    markers = "".join(f"__{k}__\n{v if isinstance(v, str) else json.dumps(v)}\n" for k, v in reports.items())
     output = f"""__GPU__
 A800, 92, 21000, 81920, 50, 250
 __TMUX__
@@ -72,6 +72,40 @@ def test_decode_telemetry_keeps_only_aggregate_progress():
     assert "predictions" not in dash.M82_SCAN and "weights.lock.sha256" in dash.M82_SCAN
 
 
+def test_suite_fold_mining_replaces_previous_validation_cursor():
+    fold = "stage8_2_oof_A"
+    last = dict(run=fold, phase="deep", epoch=18, loss_ce=.52)
+    rows = [dict(split="val", decoder="sft_dropped_raw16"), last, dict(run=fold, complete=True, leaders={}),
+            dict(beam=16, decoded=256, count=13000, batch=80)]
+    snapshot = remote("m82_suite", {fold: dict(history=[last], training_complete=True)}, rows)
+    for data in (snapshot, dash.merge_snapshot(None, snapshot)):
+        run = data["run"]
+        assert run["m82key"] == fold and run["summary"]["decoded"] == 256
+        assert run["summary"]["count"] == 13000 and "decoder" not in run["summary"]
+
+
+def test_live_validation_requires_matching_seal_and_training_reports():
+    def digest(obj):
+        return hashlib.sha256((json.dumps(obj) + "\n").encode()).hexdigest()
+
+    sft, rpo = (dict(training_complete=True, best_step=i) for i in (1, 2))
+    generation = dict(sft_greedy=dict(count=512, exact_count=110), rpo_rdkit=dict(count=512, exact_count=140))
+    val = dict(generation=generation, ids=["validation-id"])
+    lock = dict(source=dict(reports=dict(sft=digest(sft), rpo=digest(rpo))), validation_sha256=digest(val))
+    setup = dict(identity=dict(split="chebi", key="sft_greedy", lock=digest(lock)), count=3300)
+    reports = {dash.M82_SFT: sft, dash.M82_RPO: rpo, "M82_VAL": val, "M82_LOCK": lock,
+               "M82_CURSOR": dict(setup=setup, parts=[dict(end=256)]),
+               "M82_SEAL": digest(lock), "M82_DIAG": dict(generation={"sft_greedy": generation["sft_greedy"]})}
+    stage = remote("m82_suite", reports)["m82"][dash.M82]
+    assert stage["weights_sha256"] == digest(lock) and stage["val_512"]["rpo_rdkit"]["exact_count"] == 140
+    assert stage["summary"]["split"] == "chebi" and stage["summary"]["count"] == 3300
+    assert not stage["complete"] and "validation-id" not in json.dumps(stage)
+    for key in ("M82_VAL", "M82_SEAL", "M82_LOCK", dash.M82_RPO):
+        stage = remote("m82_suite", {**reports, key: {}})["m82"][dash.M82]
+        assert not stage["summary"]
+        assert not stage["weights_sha256"] and set(stage["val_512"]) == {"sft_greedy"}
+
+
 def test_local_sealed_tracks(tmp_path):
     runs = tmp_path / "m8_2/runs"
     folder = runs / dash.M82
@@ -84,10 +118,12 @@ def test_local_sealed_tracks(tmp_path):
     def row(n):
         return dict(count=n, exact_count=12, exact_match=12/n)
 
-    hashes = {mode: write(runs / name / "metrics.json", dict(training_complete=True, history=[]))
+    hashes = {mode: write(runs / name / "metrics.json", dict(training_complete=True, history=[],
+                                                            best_step=0 if mode == "rpo" else None))
               for mode, name in (("sft", dash.M82_SFT), ("rpo", dash.M82_RPO))}
     keys = [m+"_"+d for m in hashes for d in ("greedy", "raw10", "raw16", "aug16", "marginal", "space", "rdkit")]
-    val = dict(generation={k: row(512) for k in keys+["sft_dropped_greedy", "sft_dropped_raw16"]})
+    extra = ["sft_dropped_greedy", "sft_dropped_raw16", "sft_marginal_scaled", "rpo_marginal_scaled"]
+    val = dict(generation={k: row(512) for k in keys+extra})
     tracks = dict(production=dict(model="sft", decoder="marginal"), dual_space=dict(model="rpo", decoder="space"),
                   rdkit_ceiling=dict(model="sft", decoder="rdkit"))
     seal = write(folder / "weights.json", dict(tracks, source=dict(reports=hashes),
@@ -102,9 +138,26 @@ def test_local_sealed_tracks(tmp_path):
     data = dash.load_artifacts(tmp_path)
     assert not data["errors"]
     stage = data["runs"][dash.M82]
+    assert set(stage["val_512"]) == set(keys+extra)
     assert stage["locked"]["production"]["key"] == "sft_marginal"
     assert stage["locked"]["rdkit_ceiling"]["probe_hits"] == 6
     assert stage["locked"]["dual_space"]["all_disjoint"]["count"] == 570
+    if shutil.which("node"):
+        js = dash.INDEX.read_text(encoding="utf8").split("<script>")[1].split("function m8Comparison()")[0]
+        js += "runs=" + json.dumps(data["runs"]) + ";\n"
+        js += """
+const dom={},document={getElementById:id=>dom[id]??={}};
+state={colab:{}}; prepareM82(); m82Comparison();
+for (const v of ['规范 B16','随机 B16','多拼写边缘化','长度缩放边缘化','双空间重排','RDKit 上限','去桥贪心',
+                 '去桥 B16','3,273','3,300','探针 8','583','570','RPO · 双空间重排']) {
+  if (!dom.m82Metrics.innerHTML.includes(v)) throw Error(v);
+}
+if (!dom.m82Note.textContent.includes(runs.stage8_m8_2.weights_sha256.slice(0,12))) throw Error('lock');
+if (!dom.m82Metrics.innerHTML.includes('沿用 SFT 权重')) throw Error('missing step-zero notice');
+runs.stage8_2_rpo.best_step=481; m82Comparison();
+if (dom.m82Metrics.innerHTML.includes('沿用 SFT 权重')) throw Error('stale step-zero notice');
+"""
+        subprocess.run(["node"], input=js.encode(), check=True, capture_output=True)
     for path in (folder / "weights.json", folder / "validation.json", runs / dash.M82_RPO / "metrics.json"):
         raw = path.read_bytes()
         path.write_bytes(raw + b" ")

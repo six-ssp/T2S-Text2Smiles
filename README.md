@@ -11,9 +11,33 @@
 ![ChEBI-20 InChIKey audit](https://img.shields.io/badge/ChEBI--20-InChIKey_audit-126B83?style=flat-square)
 ![License not specified](https://img.shields.io/badge/License-not_specified-64748B?style=flat-square)
 
-[Results](docs/RESULTS.md) · [M8-1 GRPO](docs/M8_1_RUN.md) · [PCDes](#pcdes--external-zero-shot-benchmark) · [M6 design](docs/M6_RESEARCH.md) · [Dashboard](#live-monitoring-dashboard) · [Run M7](#reproduce-m7) · [All stages](#reproducing-each-stage)
+[Results](docs/RESULTS.md) · [M8-2 dual space](docs/M8_2_RUN.md) · [M8-1 GRPO](docs/M8_1_RUN.md) · [PCDes](#pcdes--external-zero-shot-benchmark) · [M6 design](docs/M6_RESEARCH.md) · [Dashboard](#live-monitoring-dashboard) · [Run M7](#reproduce-m7) · [All stages](#reproducing-each-stage)
 
 </div>
+
+## M8-2 · Does the generator use its molecular bridge?
+
+**Yes on validation, but preference updates did not improve the selected
+model.** Replacing the learned bridge with null slots reduced canonical
+Exact from 165 to 153 of 512 for greedy decoding and from 177 to 170 for
+Beam-16. All six updated RPO checkpoints on 256 validation prompts trailed
+the SFT initialization. The selection rule retained step zero.
+
+| Validation-locked rule | ChEBI 3,273 | ChEBI 3,300 | Probes | PCDes 583 / 570 |
+|:--|--:|--:|--:|--:|
+| **Production: SFT canonical Beam-10** | **1,068 (32.63%)** | **1,068 (32.36%)** | 5/8 | 29 / 29 |
+| Beam-16 + frozen v4 cosine | 1,056 (32.26%) | 1,056 (32.00%) | 5/8 | 31 / 31 |
+| Optional Beam-16 + M7-2 RDKit verifier | 1,146 (35.01%) | 1,146 (34.73%) | 5/8 | 32 / 32 |
+
+Only the optional verifier exceeded 35% on the 3,273 matched prompts.
+Its one-hit lead over M7-2 dual RDKit was inconclusive (248 wins, 247
+losses; exact McNemar p = 1). M8-2 decoded all 3,300 prompts. None of
+the 27 additional rows was an exact match. Earlier milestones used this
+benchmark (`test_previously_seen: true`).
+
+[Interpretation](docs/RESULTS.md#m8-2--dual-space-generation) ·
+[All metrics and paired intervals](docs/M8_2_METRICS.md) ·
+[Training, recovery and verification](docs/M8_2_RUN.md)
 
 ## M8-1 · Can training improve the first hypothesis?
 
@@ -43,6 +67,12 @@ strict isomeric Exact is distinct from InChI agreement.
 [Full metrics and uncertainty](docs/RESULTS.md#one-locked-chebi-20-test-evaluation) · [What the validation lock selected](docs/RESULTS.md#what-the-lock-selected) · [Run M7](#reproduce-m7)
 
 ## Architecture Overview
+
+M8-2 replaces the null slots of the M7-2 generator below with a
+[jointly trained bridge](src/t2s/models/dual_space_generator.py). Its
+48 queries predict canonical VAE latents even when the decoder learns
+an alternate spelling. A separate mode token selects the spelling;
+the decoder supports 384 positions without extending the frozen teacher.
 
 ```mermaid
 flowchart TD
@@ -253,7 +283,10 @@ T2S-Text2Smiles/
 │   ├── m6_1_run.sh · train_hybrid_v3.py · eval_m6_1_val.py
 │   ├── m6_verifier_data.py · train_verifier.py · eval_m6_2.py
 │   ├── train_hybrid_v4_clean.py · m7_deep_oof.py · m7_groups.py
-│   └── train_verifier_v2.py · m7_fusion.py · eval_m7_2.py · pull_m7_2.sh
+│   ├── train_verifier_v2.py · m7_fusion.py · eval_m7_2.py · pull_m7_2.sh
+│   ├── train_m8_grpo.py · eval_m8_1.py · pull_m8_1.sh
+│   ├── prepare_m8_2_enum.py · train_m8_2.py · m8_2_oof_pairs.py · train_m8_2_rpo.py
+│   └── m8_2_run.sh · eval_m8_2.py · pull_m8_2.sh
 ├── dashboard/         Simplified Chinese monitoring UI
 ├── docs/              Design · stage reports · RESULTS.md
 ├── tests/             Offline smoke tests and regression checks

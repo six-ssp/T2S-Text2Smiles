@@ -427,8 +427,9 @@ function m82Comparison(){
  const active=live?.m82key, report=runs.stage8_m8_2;
  $('m82').hidden=!active&&!Object.keys(m82Names).some(key=>runs[key]);
  if($('m82').hidden)return;
- const decoders={greedy:'贪心',raw10:'原始 B10',raw16:'原始 B16',aug10:'随机 B10',aug16:'随机 B16',
-   marginal:'多拼写边缘化',space:'空间重排',rdkit:'RDKit 上限',dropped_greedy:'去桥贪心',dropped_raw16:'去桥 B16'};
+ const decoders={greedy:'规范贪心',raw10:'规范 B10',raw16:'规范 B16',aug10:'随机 B10',aug16:'随机 B16',
+   marginal:'多拼写边缘化',marginal_scaled:'长度缩放边缘化（诊断）',space:'双空间重排',rdkit:'RDKit 上限',
+   dropped_greedy:'去桥贪心',dropped_raw16:'去桥 B16'};
  const method=key=>key?.replace(/^(sft|rpo)_/,(_,model)=>model.toUpperCase()+' · ').replace(/ · (.+)$/,(_,d)=>' · '+(decoders[d]||d));
  $('m82Note').textContent=report?.weights_sha256?'验证集锁定 · SHA-256 '+report.weights_sha256.slice(0,12)+'…':
    live?.name==='m82_enum'?'正在准备随机 SMILES 拼写池':'分子上限 384 词元 · 仅以规范拼写计算分子空间锚点';
@@ -436,8 +437,9 @@ function m82Comparison(){
    const running=active===key&&live.running, evaluation=key==='stage8_m8_2';
    const run=active===key&&(running||!runs[key])?live:runs[key];
    const status=running?(state.colab.online?'running':'stale'):run?.complete?'completed':run?'snapshot':'pending';
-   const label=status==='running'&&evaluation?'评估中':stageLabels[status];
    const m=run?.summary||{}, p=run?.progress, r=p||run?.latest;
+   const mining=key.includes('_oof_')&&m.beam&&m.count;
+   const label=status==='running'&&(evaluation||mining)?(evaluation?'评估中':'挖掘中'):stageLabels[status];
    let value=running?'正在准备':'等待数据', detail='';
    if(evaluation){
      if(report?.locked)value='纯单模型 · '+pct(report.summary.exact_match)+'（3,273 条）';
@@ -449,9 +451,12 @@ function m82Comparison(){
    }else if(run){
      value=run.rpo?'第 '+size(r.step??r.global_step??m.global_step)+' 步':
        (r.phase==='broad'?'广域预训练':'深度微调')+' · 第 '+size(r.epoch)+' 轮';
+     if(mining)value='束宽 '+size(m.beam)+' · 已解码 '+size(m.decoded)+' / '+size(m.count);
      if(p?.total_batches)detail+='<div class="bar"><i style="width:'+widthPct(100*p.batch/p.total_batches)+'"></i></div>';
      detail+='<p>CE Loss '+fixed(m.loss_ce)+' · 锚定 '+fixed(m.loss_anchor)+'</p><p>Bridge Cosine '+fixed(m.bridge_cos)+'</p>';
      if(run.rpo)detail+='<p>偏好损失 '+fixed(m.loss_pref)+' · 边距 '+fixed(m.delta_r)+'</p>';
+     if(run.rpo&&run.complete&&Number.isInteger(run.best_step))
+       detail+='<p>验证选中第 '+size(run.best_step)+' 步'+(run.best_step===0?'（SFT 初始权重）':'')+'</p>';
      if(!key.includes('_oof_'))detail+='<p>验证 Exact '+pct(m.exact_match)+' · Morgan '+fixed(m.morgan_fts)+'</p><p>Retention R · NLL '+
        fixed(m.retention_nll)+(m.retention_nll>m.retention_limit?' <span class="warn">超出阈值</span>':'')+'</p>';
    }
@@ -462,9 +467,12 @@ function m82Comparison(){
  const val=report?.val_512, locked=report?.locked;
  let html='';
  if(val?.sft_greedy){
-   const rows=['greedy','raw10','raw16','aug16','marginal','space','dropped_greedy','dropped_raw16'].map(d=>[
+   const rows=['greedy','raw10','raw16','aug16','marginal','marginal_scaled','space','rdkit','dropped_greedy','dropped_raw16']
+    .filter(d=>val['sft_'+d]||val['rpo_'+d]).map(d=>[
      decoders[d],size(val['sft_'+d]?.exact_count),size(val['rpo_'+d]?.exact_count)]);
-   html=table('验证集消融 · 512 条',['解码方式','SFT 命中','RPO 命中'],rows,'去桥仅在 SFT 上测试。边缘化合并规范与随机拼写各 10 束的序列概率。');
+   const baseline=runs.stage8_2_rpo?.best_step===0;
+   const note=baseline?'RPO 验证选中第 0 步，沿用 SFT 权重；此列不代表偏好更新后的结果。':'';
+   html=table('验证集消融 · 512 条',['解码方式','SFT 命中',baseline?'RPO 第 0 步命中':'RPO 命中'],rows,note+'去桥仅在 SFT 上测试。边缘化按分子合并规范与随机拼写各 10 束的序列概率。长度缩放仅作诊断，不参与选型。');
  }
  if(locked){
    const labels={production:'纯单模型',dual_space:'双空间重排',rdkit_ceiling:'RDKit 上限'};
