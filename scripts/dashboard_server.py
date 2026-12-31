@@ -58,7 +58,8 @@ ALIASES = {
     **{f"m2t_r@{k}": () for k in (1, 5, 10)},
     **{key: () for key in ("loss", "recon_loss", "inv_loss", "flow_loss", "kl_raw",
                            "mu_std", "active_dims", "lr", "global_step", "epoch",
-                           "retention_exact", "retention_nll", "val_nll_256")}
+                           "retention_exact", "retention_nll", "val_nll_256",
+                           "loss_ce", "loss_anchor", "bridge_cos", "p_aug", "loss_pref", "delta_r")}
 }
 
 
@@ -413,6 +414,115 @@ def m72_artifacts(folder, report, read, errors):
 
 GRPO_RUNS = ("stage8_grpo_tiered", "stage8_grpo_exact_only")
 M81 = "stage8_m8_1"
+M82_SFT, M82_RPO = "stage8_2_dualspace_aug", "stage8_2_rpo"
+M82_TRAIN = (M82_SFT, "stage8_2_oof_A", "stage8_2_oof_B", M82_RPO)
+M82 = "stage8_m8_2"
+
+
+def m82_run(report, name):
+    """Separate in-flight batches from completed epochs or half-epoch evaluations."""
+    points = {}
+    rpo = name == M82_RPO
+    rows = report.get("history")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        step = row.get("step", row.get("global_step"))
+        index = number(step if rpo else row.get("epoch"))
+        if index is None:
+            continue
+        phase = str(row.get("phase", "rpo" if rpo else "deep"))
+        # A resumed log can repeat a half epoch; do not deduplicate RPO by epoch.
+        while points:
+            prev_phase, prev_index = next(reversed(points))
+            if prev_phase != phase or prev_index < index:
+                break
+            points.popitem()
+        points[phase, index] = dict(row, step=step, phase=phase)
+    run = summarize(report, list(points.values()))
+    live = section(report, "live") or section(report, "progress")
+    if report.get("training_complete") or report.get("complete"):
+        live = {}
+    progress = dict(live, total_batches=live.get("steps", live.get("total_batches"))) if live else None
+    summary = run["summary"]
+    summary.update(metrics(live))
+    if rpo:
+        baseline = next((row for row in run["history"] if row["step"] == 0), {})
+        if number(baseline.get("retention_nll")) is not None:
+            summary["retention_limit"] = baseline["retention_nll"] + .15
+    run.update(m82=True, rpo=rpo, scope="val_256", best_step=report.get("best_step"),
+               complete=bool(report.get("training_complete") or report.get("complete")),
+               phase=live.get("phase", report.get("phase", run["latest"].get("phase"))),
+               planned_epochs=report.get("planned_epochs"), progress=progress)
+    return run
+
+
+def m82_artifacts(folder, read, errors):
+    """Show sealed held-out results only when both upstream training reports match."""
+    runs, digests = {}, {}
+    for name in M82_TRAIN:
+        digest = hashlib.sha256()
+        report = read(folder / name / "metrics.json", digest)
+        if report:
+            runs[name] = m82_run(report, name)
+            digests[name] = digest.hexdigest()
+    path = folder / M82
+    report = read(path / "metrics.json")
+    if not report or not report.get("complete"):
+        return runs
+
+    def result(row, count):
+        score = scores(row)
+        hits = score.get("exact_count")
+        if (score.get("count") != count or hits is None or not hits.is_integer()
+                or not 0 <= hits <= count or not math.isclose(score.get("exact_match", -1), hits/count, abs_tol=1e-6)):
+            raise ValueError("wrong population or exact count")
+        return score
+
+    try:
+        seal, val_hash, pc_hash = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+        lock = read(path / "weights.json", seal)
+        val = read(path / "validation.json", val_hash)
+        external = read(path / "pcdes_zeroshot.json", pc_hash)
+        modes = {"sft": M82_SFT, "rpo": M82_RPO}
+        if (not lock or not val or not external or not external.get("complete")
+                or external.get("retuned") is not False
+                or (path / "weights.lock.sha256").read_text(encoding="ascii").strip() != seal.hexdigest()
+                or report.get("weights_sha256") != seal.hexdigest()
+                or external.get("weights_sha256") != seal.hexdigest()
+                or report.get("pcdes_sha256") != pc_hash.hexdigest()
+                or lock.get("validation_sha256") != val_hash.hexdigest()
+                or any(name not in runs or not runs[name]["complete"]
+                       or section(lock, "source", "reports").get(k) != digests[name] for k, name in modes.items())):
+            raise ValueError("weights, training, validation or external report mismatch")
+        pure = ("greedy", "raw10", "raw16", "aug16", "marginal")
+        keys = {mode+"_"+decoder for mode in modes for decoder in (*pure, "space")}
+        keys.update(("sft_dropped_greedy", "sft_dropped_raw16"))
+        panel = {k: result(section(val, "generation", k), 512) for k in sorted(keys)}
+        locked = {}
+        for track, choices in (("production", pure), ("dual_space", ("space",)), ("rdkit_ceiling", ("rdkit",))):
+            rule = section(lock, track)
+            if track == "rdkit_ceiling" and not rule:
+                continue
+            if (rule.get("model") not in modes or rule.get("decoder") not in choices
+                    or section(report, track) != rule):
+                raise ValueError("invalid locked track")
+            key = rule["model"] + "_" + rule["decoder"]
+            held = {split: result(section(report, split, key), n)
+                    for split, n in (("test_len256", 3273), ("test_rdkit", 3300))}
+            for split, n in (("paired_disjoint", 583), ("all_disjoint", 570)):
+                held[split] = result(section(external, split, "generation", key), n)
+            hits = number(section(report, "probe_hits").get(key))
+            if hits is None or not hits.is_integer() or not 0 <= hits <= 8:
+                raise ValueError("invalid probe count")
+            locked[track] = dict(held, key=key, probe_hits=hits)
+    except (OSError, ValueError) as exc:
+        errors.append(f"m8_2/metrics.json: {exc}")
+        return runs
+    runs[M82] = dict(summarize({}, []), complete=True, locked=locked, val_512=panel,
+                     weights_sha256=seal.hexdigest(), scope="test_len256",
+                     summary=locked["production"]["test_len256"])
+    return runs
 
 
 def grpo_run(report):
@@ -586,6 +696,7 @@ def load_artifacts(root):
             runs["m1"]["summary"].setdefault(key, value)
     runs.update(m7_artifacts(root / "m7_1", read, errors))
     runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
+    runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
     return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2)
 
 
@@ -618,7 +729,8 @@ def parse_log(lines, phase=None):
                 phase, planned, progress = row["phase"], None, None
             planned = row.get("planned_epochs", planned)
             total = row.get("steps", row.get("total_batches", row.get("batches")))
-            if "batch" in row and number(total):
+            m82_epoch = row.get("run") in M82_TRAIN and ("samples" in row or "val_exact_256" in row)
+            if "batch" in row and number(total) and not m82_epoch:
                 progress = dict(row, phase=phase, total_batches=total)
                 continue
             if "paired_unique" in row or "unlabeled_unique" in row:
@@ -633,7 +745,10 @@ def parse_log(lines, phase=None):
             if row.get("beam") and row.get("decoded"):
                 extra.update({k: number(row.get(k)) for k in ("beam", "decoded", "count")})
                 continue
-            if row.get("model") in ("sft", "tiered", "exact_only") and row.get("decoder"):
+            if row.get("split") and str(row.get("decoder", "")).startswith(("sft_", "rpo_")):
+                extra.update(split=row["split"], decoder=row["decoder"])
+                continue
+            if row.get("model") in ("sft", "tiered", "exact_only", "rpo") and row.get("decoder"):
                 extra.update({k: row.get(k) for k in ("split", "model", "decoder")})
                 continue
             if row.get("run") == "stage7_m7_1":
@@ -742,10 +857,77 @@ REMOTE = ROOTS["colab"] + " " + SCAN  # Used by monitor_colab.py and colab_job.s
 # to evaluation or a resumed job replaces its stdout log. No held-out files.
 GRPO_SCAN = "".join(f'; echo; echo __{name}__; cat "$root/runs/{name}/metrics.json" 2>/dev/null || true'
                     for name in GRPO_RUNS)
+# Never request held-out rows, beam banks or predictions. The sole decoding
+# cursor contains chunk offsets/digests; only consider non-val cursors after seal.
+M82_SCAN = "".join(f'; echo; echo __{name}__; cat "$root/runs/{name}/metrics.json" 2>/dev/null || true'
+                   for name in M82_TRAIN)
+M82_SCAN += " ".join(line.strip() for line in r"""
+; d="$root/runs/stage8_m8_2";
+echo; echo __M82_DIAG__;
+if [ -s "$d/diagnostic.json" ] && [ -s "$d/diagnostic.sha256" ] &&
+   [ "$(sha256sum "$d/diagnostic.json" | cut -d' ' -f1)" = "$(cat "$d/diagnostic.sha256")" ]; then
+  cat "$d/diagnostic.json";
+fi;
+echo; echo __M82_CURSOR__;
+if [ -s "$d/weights.json" ] && [ -s "$d/weights.lock.sha256" ] &&
+   [ "$(sha256sum "$d/weights.json" | cut -d' ' -f1)" = "$(cat "$d/weights.lock.sha256")" ]; then
+  cursor=$(ls -t "$d"/*.progress.json 2>/dev/null | head -1);
+else
+  cursor=$(ls -t "$d"/val_*.progress.json 2>/dev/null | head -1);
+fi;
+if [ -n "$cursor" ]; then cat "$cursor"; fi
+""".splitlines())
+
+
+def m82_remote(sections, run):
+    def read(key):
+        try:
+            obj = decode(sections.get(key) or "{}")
+        except ValueError:
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
+    stages = {}
+    for name in M82_TRAIN:
+        report = read(name)
+        if report:
+            stages[name] = m82_run(report, name)
+    diag = section(read("M82_DIAG"), "generation")
+    cursor = read("M82_CURSOR")
+    setup, parts = section(cursor, "setup"), cursor.get("parts")
+    identity = section(setup, "identity")
+    progress = {}
+    if isinstance(parts, list) and parts and isinstance(parts[-1], dict):
+        progress = dict(split=identity.get("split"), decoder=identity.get("key"),
+                        decoded=number(parts[-1].get("end")), count=number(setup.get("count")))
+    if diag or progress:
+        panel = {k: scores(v) for k, v in diag.items() if isinstance(v, dict) and v.get("count") == 512}
+        stages[M82] = dict(summarize({}, []), val_512=panel, summary=progress, complete=False)
+
+    job = run["name"]
+    if not (job.startswith("m82_") or job in (*M82_TRAIN, M82)):
+        return stages
+    key = {"m82_sft": M82_SFT, "m82_rpo": M82_RPO}.get(job, job)
+    if key not in M82_TRAIN:
+        fallback = run["latest"].get("run")
+        if fallback not in M82_TRAIN or run["summary"].get("decoder") or job == M82:
+            fallback = M82
+        key = next((k for k in M82_TRAIN if k in stages and not stages[k]["complete"]),
+                   fallback if job != "m82_enum" else job)
+    run["m82key"] = key
+    if key in M82_TRAIN:
+        run.update(stages.get(key) or m82_run(run, key))
+    elif key == M82:
+        summary = run["summary"]
+        run.update(stages.get(key) or summarize({}, []))
+        if not run["summary"]:
+            run["summary"] = summary
+    return stages
 
 
 def parse_remote(output):
-    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_grpo_\w+)__\r?$", output, flags=re.M)
+    parts = re.split(r"^__(GPU|TMUX|LOGS|ACTIVE|ROWS|TAIL|CHECKPOINTS|stage8_(?:grpo|2)_\w+|M82_DIAG|M82_CURSOR)__\r?$",
+                     output, flags=re.M)
     sections = {key: val.strip("\r\n") for key, val in zip(parts[1::2], parts[2::2])}
     if not all(k in sections for k in ("GPU", "TMUX", "LOGS", "ACTIVE", "ROWS", "TAIL", "CHECKPOINTS")) or not sections["GPU"]:
         raise ValueError("Incomplete SSH telemetry")
@@ -778,13 +960,14 @@ def parse_remote(output):
             grpo[key] = grpo_run(report)
     if run["name"] in GRPO_RUNS:
         run.update(grpo.get(run["name"]) or grpo_run(run))
-    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo,
+    m82 = m82_remote(sections, run)
+    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo, m82=m82,
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
 def fetch_remote(snapshot=False, remote_host="colab"):
     cmd = ["wsl", "-e", "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-           remote_host, ROOTS[remote_host] + " " + SCAN + (GRPO_SCAN if remote_host == "a800" else "")]
+           remote_host, ROOTS[remote_host] + " " + SCAN + (GRPO_SCAN + M82_SCAN if remote_host == "a800" else "")]
     if snapshot and remote_host == "colab":
         cmd[2:2] = ["flock", "-n", "-E", "73", "/mnt/e/t2s_artifacts/.ssh.lock",
                     "timeout", "-k", "1", "15"]
@@ -814,6 +997,9 @@ def merge_snapshot(base, snap):
     if isinstance(snap.get("grpo"), dict):
         data["grpo"] = {k: grpo_run(v) for k, v in snap["grpo"].items()
                         if k in GRPO_RUNS and isinstance(v, dict)}
+    if isinstance(snap.get("m82"), dict):
+        data["m82"] = {k: v for k, v in snap["m82"].items()
+                       if k in (*M82_TRAIN, M82) and isinstance(v, dict)}
     if isinstance(snap.get("gpu"), dict):
         data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
     for key in ("tmux", "tail", "logs", "checkpoints"):
@@ -887,6 +1073,11 @@ def merge_snapshot(base, snap):
                running=report.get("running", name in sessions))
     if name in GRPO_RUNS:
         run.update(grpo_run(dict(report, history=history)))
+    key = report.get("m82key", name)
+    if key in M82_TRAIN:
+        run.update(m82_run(dict(report, history=history), key), m82key=key)
+    elif key == M82:
+        run.update(m82key=key, summary=section(report, "summary"))
     if m7:
         if tail["progress"]:
             run["progress"] = tail["progress"]

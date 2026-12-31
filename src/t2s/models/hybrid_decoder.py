@@ -149,10 +149,16 @@ class ChemicalLatentHybridDecoder(nn.Module):
         """
         if self.training:
             raise RuntimeError("Call eval() before cached inference")
+        mem, pad = self.memory(ids, attention_mask, z_chem)
+        return self._beam_from_memory(ids, mem, pad, bos_id, eos_id, beam_size,
+                                      length_penalty, max_len, return_trace)
+
+    def _beam_from_memory(self, ids, mem, pad, bos_id, eos_id, beam_size,
+                          length_penalty, max_len, return_trace):
+        """Cached search shared by the fixed-prior and trainable-bridge generators."""
         b, k = len(ids), beam_size
         if k < 1 or k > self.lm_head.out_features-2:
             raise ValueError("Invalid beam width")
-        mem, pad = self.memory(ids, attention_mask, z_chem)
         mem = mem.repeat_interleave(k, 0)
         visible = (~pad).repeat_interleave(k, 0)[:, None, None, :]
         caches = [{} for _ in self.decoder.layers]
