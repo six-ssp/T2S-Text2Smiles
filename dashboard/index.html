@@ -68,14 +68,14 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 #m72Cards dd{margin:4px 0 0;font:15px var(--mono)}
 #m72Note:not(:empty){margin:8px 0 14px}
 #m72Transfer strong{color:var(--mint)}
-#m8Pipeline,#m82Pipeline,#m9Pipeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px}
+#m8Pipeline,#m82Pipeline,#m92Pipeline,#m9Pipeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:14px}
 #m82Pipeline{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
-:is(#m8Pipeline,#m82Pipeline,#m9Pipeline) .stage{text-align:left;display:block;font:inherit}
-:is(#m8Pipeline,#m82Pipeline,#m9Pipeline) button:hover{border-color:var(--mint)}
-:is(#m8Pipeline,#m82Pipeline,#m9Pipeline) .stage:after{display:none}
-:is(#m8Pipeline,#m82Pipeline,#m9Pipeline) .bar{margin:10px 0 7px}
-:is(#m8Metrics,#m82Metrics,#m9Metrics):not(:empty){margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
-:is(#m8Metrics,#m82Metrics,#m9Metrics) strong{color:var(--mint)}
+:is(#m8Pipeline,#m82Pipeline,#m92Pipeline,#m9Pipeline) .stage{text-align:left;display:block;font:inherit}
+:is(#m8Pipeline,#m82Pipeline,#m92Pipeline,#m9Pipeline) button:hover{border-color:var(--mint)}
+:is(#m8Pipeline,#m82Pipeline,#m92Pipeline,#m9Pipeline) .stage:after{display:none}
+:is(#m8Pipeline,#m82Pipeline,#m92Pipeline,#m9Pipeline) .bar{margin:10px 0 7px}
+:is(#m8Metrics,#m82Metrics,#m92Metrics,#m9Metrics):not(:empty){margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
+:is(#m8Metrics,#m82Metrics,#m92Metrics,#m9Metrics) strong{color:var(--mint)}
 #m9Metrics.final:not(:empty){grid-template-columns:minmax(0,1fr)}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):not(:nth-child(6n)):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
@@ -185,6 +185,12 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <div class="stat" id="disks"></div>
 </section>
 <div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
+<section id="m92" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-2 · 双空间分子生成 Large</h2>
+ <span class="sub" id="m92Note"></span></div>
+ <div id="m92Pipeline"></div>
+ <div class="m5Grid" id="m92Metrics"></div>
+</section>
 <section id="m9" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-1 · 原生 384 分子重建与双向检索</h2>
  <span class="sub" id="m9Note"></span></div>
@@ -389,6 +395,48 @@ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${ti
    <table><thead><tr>${headers.map(v=>'<th>'+v+'</th>').join('')}</tr></thead>
    <tbody>${rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>
    <p class="sub">${note}</p></article>`;
+
+function m92Comparison(){
+ const names={stage9_2_dualspace_large:'生成器 · 原生 384',stage9_2_oof_A:'折外教师 A',stage9_2_oof_B:'折外教师 B',
+   stage9_verifier_v3_neuro_symbolic_v3:'验证器 v3 · 组成与立体化学',stage9_verifier_v3_smiles_only_v3:'验证器 v3 · 仅 SMILES',stage9_m9_2:'锁定评估'};
+ const stages={...remote?.m92,...state.local?.m92};
+ // Older daemon on 8765: use only named log rows; do not restart the server.
+ const rows=(remote?.tail||[]).flatMap(line=>{try{return [JSON.parse(line)]}catch{return []}});
+ let active=null;
+ for(const r of rows){
+   const k=r?.run==='stage9_verifier_v3'?r.run+'_'+r.arm:r?.run;
+   if(!Object.hasOwn(names,k))continue;
+   active=k;
+   const old=stages[k]||{};
+   if(!old.complete&&(!old.global_step||r.global_step>=old.global_step)){
+     stages[k]={...old,...r};
+     if(r.val_exact_256!=null)stages[k].exact=r.val_exact_256;
+   }
+ }
+ $('m92').hidden=!Object.keys(stages).length;
+ if($('m92').hidden)return;
+ const ev=stages.stage9_m9_2||{};
+ $('m92Note').textContent=ev.complete?'锁定评估完成 · 不再调参':ev.weights_sha256?'权重已封存 · SHA-256 '+ev.weights_sha256.slice(0,12):
+   '仅用验证集选型 · 双保留集约束';
+ const phases={broad:'广域预训练',deep:'深度微调',val:'验证消融',sealed:'已封存',chebi:'ChEBI 评估',
+    pcdes:'PCDes 零样本',probes:'手写探针',complete:'评估完成',prepare:'准备数据'};
+ $('m92Pipeline').innerHTML=Object.entries(names).map(([key,label])=>{
+   const r=stages[key],running=live?.running&&active===key;
+   const status=r?.complete?'completed':running?(state.colab.online?'running':'stale'):r?'snapshot':'pending';
+   const phase=phases[r?.phase]||(key.startsWith('stage9_verifier')?'列表排序':'准备中');
+   let body=r?'<h3>'+phase+(r.epoch?' · 第 '+size(r.epoch)+' 轮':'')+'</h3>':'';
+   if(r?.steps)body+='<div class="bar"><i style="width:'+widthPct(100*r.batch/r.steps)+'"></i></div><p>批次 '+
+     size(r.batch)+' / '+size(r.steps)+' · 损失 '+fixed(r.loss)+'</p>';
+   if(r?.exact!=null)body+='<p>最近验证 · 256 条 · 精确率 '+pct(r.exact)+'</p>';
+   if(r?.decoder)body+='<p>解码方式 · '+esc(r.decoder)+'</p>';
+   return '<article class="stage '+status+'"><span class="between"><b>'+label+'</b>'+
+     pill(status==='running'&&key==='stage9_m9_2'?'评估中':stageLabels[status],status)+'</span>'+body+'</article>';
+ }).join('');
+ const panels={test_len256:'ChEBI · 3,273',test_rdkit:'ChEBI · 3,300',pcdes_583:'PCDes · 583',pcdes_570:'PCDes · 570'};
+ $('m92Metrics').innerHTML=ev.complete&&ev.scores?table('规范异构 SMILES 精确匹配率',
+   ['评估集','纯生成','空间重排','神经符号','仅 SMILES'],Object.entries(panels).map(([k,label])=>
+   [label,...['pure','space','neuro','smiles'].map(a=>pct(ev.scores[k]?.[a]))]),'权重按验证集 512 条封存。测试集在历史里程碑中已使用。'):'';
+}
 
 function prepareM9(){
  // A verified local assessment takes precedence over a pre-reboot SSH snapshot.
@@ -1130,6 +1178,7 @@ function selectRun(){
 }
 function render(snapshot){
  state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs={...state.local.runs,...remote?.grpo};
+ m92Comparison();
  prepareM9();
  prepareM82();
  // A page reload can precede the coordinator's dashboard service restart.

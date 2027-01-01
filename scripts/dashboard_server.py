@@ -722,6 +722,29 @@ def m9_archive(folder, runs, read, errors):
     return {k: section(final, k) for k in ("reconstruction", "retrieval", "comparison_m7_2_v4", "text_cache")}
 
 
+M92_TRAIN = ("stage9_2_dualspace_large", "stage9_2_oof_A", "stage9_2_oof_B")
+M92_VER, M92_EVAL = "stage9_verifier_v3", "stage9_m9_2"
+M92_FILES = {key: key + "/metrics.json" for key in M92_TRAIN}
+M92_FILES.update({M92_VER + "_" + arm: M92_VER + "/" + arm + "/metrics.json"
+                  for arm in ("neuro_symbolic_v3", "smiles_only_v3")})
+M92_FILES[M92_EVAL] = M92_EVAL + "/status.json"
+
+
+def m92_summary(key, report):
+    """Small progress-only view; never send captions, beam rows or optimizer state."""
+    if key == M92_EVAL:
+        return {k: report.get(k) for k in ("phase", "decoder", "weights_sha256", "complete", "scores")}
+    rows = [r for r in report.get("history", []) if isinstance(r, dict)]
+    last = report.get("live") or (rows[-1] if rows else {})
+    result = {k: last.get(k) for k in ("phase", "epoch", "batch", "steps", "loss", "global_step", "bridge_cos")}
+    result.update(complete=report.get("training_complete", False), best_epoch=report.get("best_epoch"))
+    for row in reversed(rows):
+        if row.get("val_exact_256") is not None:
+            result.update(exact=row["val_exact_256"], val_epoch=row["epoch"], val_phase=row["phase"])
+            break
+    return result
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -805,7 +828,22 @@ def load_artifacts(root):
     runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
     runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
     evaluation = m9_archive(root / "m9_1", runs, read, errors)
-    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation)
+    folder = root / "m9_2"
+    m92 = {}
+    if (folder / "SHA256SUMS").is_file():
+        try:
+            pins = {p: h for h, p in (line.split() for line in (folder / "SHA256SUMS").read_text().splitlines())}
+            for key, name in M92_FILES.items():
+                path = folder / "runs" / name
+                digest = hashlib.sha256()
+                report = read(path, digest)
+                if not report or pins.get("runs/"+name) != digest.hexdigest():
+                    raise ValueError("unverified report: " + name)
+                m92[key] = m92_summary(key, report)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append(f"m9_2: {exc}")
+            m92.clear()
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation, m92=m92)
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
@@ -1080,6 +1118,8 @@ def m82_remote(sections, run):
 
 
 M9_SCAN = '; echo; echo __M9_FREE__; df -B1 --output=avail "$root" | tail -1'
+M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{file}" 2>/dev/null || true'
+                   for key, file in M92_FILES.items())
 M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{key}/{file}" 2>/dev/null || true'
                    for key, file in ((M9_CORPUS, "manifest.json"), (M9_VAE, "metrics.json"),
                                      (M9_ALIGN, "metrics.json")))
@@ -1152,8 +1192,16 @@ def parse_remote(output):
         run.update(grpo.get(run["name"]) or grpo_run(run))
     m82 = m82_remote(sections, run)
     m9 = m9_remote(sections, run)
+    m92 = {}
+    for key in M92_FILES:
+        try:
+            report = decode(sections.get(key) or "{}")
+            if isinstance(report, dict) and report:
+                m92[key] = m92_summary(key, report)
+        except (ValueError, KeyError, TypeError):
+            continue
     return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo, m82=m82,
-                m9=m9, free_bytes=number(sections.get("M9_FREE")),
+                m9=m9, m92=m92, free_bytes=number(sections.get("M9_FREE")),
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
 
@@ -1195,6 +1243,8 @@ def merge_snapshot(base, snap):
     if isinstance(snap.get("m9"), dict):
         data["m9"] = {k: v for k, v in snap["m9"].items() if k in M9_FILES and isinstance(v, dict)}
         data["free_bytes"] = number(snap.get("free_bytes"))
+    if isinstance(snap.get("m92"), dict):
+        data["m92"] = {k: v for k, v in snap["m92"].items() if k in M92_FILES and isinstance(v, dict)}
     if isinstance(snap.get("gpu"), dict):
         data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
     for key in ("tmux", "tail", "logs", "checkpoints"):
