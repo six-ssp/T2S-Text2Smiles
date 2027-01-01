@@ -1,13 +1,27 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
-## M9-2 · Generation study
+## M9-2 · Native-384 generation
 
-The [preregistered run](M9_2_RUN.md) retains the strict Broad firewall and
-admits 5,698 additional ChEBI rows for Deep under a full-InChIKey rule.
-The [metrics ledger](M9_2_METRICS.md) distinguishes the two ChEBI
-denominators and the nested PCDes panels. No M9-1 reconstruction or
-retrieval percentage is a text-to-SMILES result. Historical exposure:
-`test_previously_seen: true`.
+The [preregistered run](M9_2_RUN.md) retained the strict Broad firewall
+and admitted 5,698 additional ChEBI rows for Deep under a full-InChIKey
+rule. On 3,273 ChEBI prompts the validation-selected raw B16, Align v5 and
+RDKit v3 tracks achieved 1,622, 1,671 and 1,791 exact matches respectively.
+
+| Panel | v3 Exact | v3 InChI | v3 bit Morgan | v3 FCD | Align-only Exact |
+|---|---:|---:|---:|---:|---:|
+| ChEBI ≤256 | 1,791/3,273 | 1,808/3,273 | .8384 | .1814 | 1,671/3,273 |
+| ChEBI full | 1,791/3,300 | 1,808/3,300 | .8376 | .1814 | 1,671/3,300 |
+| PCDes | 68/583 | 70/583 | .4423 | 4.0085 | 72/583 |
+| PCDes strict | 68/570 | 70/570 | .4440 | 4.0713 | 72/570 |
+
+Against M8-2 RDKit, v3 rescued 745 and lost 100 of the same 3,273 rows
+(+19.71 pp, paired 95% CI +18.12 to +21.33; exact McNemar p = 1.14e−122).
+All 27 additional ChEBI prompts were decoded, none exactly. Across eight
+hand-written probes the raw and reranked tracks solved five and six,
+respectively. Validation showed no Exact gain from the bridge at inference.
+The changes in training data, encoder, decoder and curriculum preclude
+assigning the cross-generation gain to any one component. See the
+[full ledger](M9_2_METRICS.md). Historical exposure: `test_previously_seen: true`.
 
 ## M9-1 · Representation learning
 

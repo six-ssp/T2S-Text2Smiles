@@ -17,12 +17,25 @@
 
 ## M9-2 · Native-384 text-to-molecule generation
 
-The [M9-2 protocol](docs/M9_2_RUN.md) couples a live BiomedBERT-large
-encoder with a 64-slot molecular bridge and a native 384-position decoder.
-The sealed Broad population contains 1,075,000 pairs; Deep admits 26,155
-ChEBI rows after the full-key and vocabulary audit. The [generation
-report](docs/M9_2_METRICS.md) separates unaided generation, frozen v5
-reranking and matched cross-encoders from reconstruction and retrieval.
+One BiomedBERT-large generator produced **1,622/3,273 exact molecules
+without reranking**. Frozen Align v5 raised this to 1,671; adding the
+new RDKit verifier raised it to **1,791**. All three tracks used the same
+canonical Beam-16 bank and validation-locked rules.
+
+| Strict canonical Exact | Pure B16 | Align v5 | Align + v3 | Oracle@16 |
+|---|---:|---:|---:|---:|
+| ChEBI-20 ≤256 · 3,273 | 49.56% | 51.05% | **54.72%** | 71.83% |
+| ChEBI-20 full · 3,300 | 49.15% | 50.64% | **54.27%** | 71.24% |
+| PCDes · 583 | 11.66% | **12.35%** | 11.66% | 19.90% |
+| PCDes strict · 570 | 11.93% | **12.63%** | 11.93% | 20.35% |
+
+The [protocol](docs/M9_2_RUN.md) reuses the sealed 1,075,000-pair Broad
+set and admits 26,155 ChEBI rows for Deep. On the historical 3,273 rows
+v3 gained 19.71 percentage points over M8-2 RDKit (paired 95% CI
+18.12–21.33). The verifier did not improve PCDes Exact over pure decoding.
+The [ablations and paired results](docs/M9_2_METRICS.md) also show no
+validation Exact advantage from retaining the bridge at inference.
+No retuning on either external panel; `test_previously_seen: true`.
 
 ## M9-1 · Native-384 representation learning
 
