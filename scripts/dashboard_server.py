@@ -676,6 +676,52 @@ def m9_run(name, report):
                 best_epoch=report.get("best_epoch") or section(report, "winner").get("epoch"))
 
 
+def m9_archive(folder, runs, read, errors):
+    """Expose held-out aggregates only from a finished, locally verified pull."""
+    reports, hashes = {}, {}
+    for name in (*M9_FILES.values(), "eval_m9_1.json"):
+        digest = hashlib.sha256()
+        report = read(folder / name, digest)
+        if report:
+            reports[name], hashes[name] = report, digest.hexdigest()
+    for stage, name in M9_FILES.items():
+        if name in reports:
+            runs[stage] = m9_run(stage, reports[name])
+    final = reports.get("eval_m9_1.json")
+    if not final:
+        return None
+
+    # SHA256SUMS is published last. Rehash the four small JSONs on refresh,
+    # not the model files already verified by pull_m9_1.sh.
+    try:
+        sums = (folder / "SHA256SUMS").read_text(encoding="ascii")
+        sealed = {name: digest for digest, name in re.findall(r"^([0-9a-f]{64})  (\S+)$", sums, re.M)}
+        if (not all(runs.get(stage, {}).get("complete") for stage in M9_FILES)
+                or final.get("complete") is not True or final.get("smoke") is not False
+                or final.get("retuned") is not False
+                or any(sealed.get(name) != digest for name, digest in hashes.items())
+                or any(final.get(Path(name).stem + "_sha256") != hashes[name] for name in M9_FILES.values())
+                or any(final.get(key) != sealed[name] for key, name in (
+                    ("vae_sha256", "vae_xl_best.pt"), ("align_sha256", "align_v5_best.pt"),
+                    ("stats_sha256", "latent_stats.pt")))
+                or section(reports["manifest.json"], "sha256").get("vocab_selfies_m9.json")
+                != sealed["vocab_selfies_m9.json"]):
+            raise ValueError("评估报告与本地归档不一致")
+        counts = section(reports["manifest.json"], "split_counts")
+        cache = section(final, "text_cache")
+        if (not section(cache, "dims").get("e_text") or not section(cache, "counts")
+                or cache.get("online_bit_exact_rows") != counts.get("val_len384")):
+            raise ValueError("文本缓存未通过验证")
+        for split in ("val_len256", "val_len384", "test_len256", "test_len384", "pcdes_583", "pcdes_570"):
+            groups = ("retrieval",) if split == "pcdes_583" else ("retrieval", "reconstruction")
+            if not counts.get(split) or any(section(final, g, split).get("count") != counts[split] for g in groups):
+                raise ValueError("评估样本数与语料清单不一致")
+    except (KeyError, OSError, ValueError) as exc:
+        errors.append(f"m9_1/eval_m9_1.json: {exc}")
+        return None
+    return {k: section(final, k) for k in ("reconstruction", "retrieval", "comparison_m7_2_v4", "text_cache")}
+
+
 def load_artifacts(root):
     root = Path(root)
     runs, errors = {}, []
@@ -758,11 +804,8 @@ def load_artifacts(root):
     runs.update(m7_artifacts(root / "m7_1", read, errors))
     runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
     runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
-    for stage, file in M9_FILES.items():
-        report = read(root / "m9_1" / file)
-        if report:
-            runs[stage] = m9_run(stage, report)
-    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2)
+    evaluation = m9_archive(root / "m9_1", runs, read, errors)
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation)
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")

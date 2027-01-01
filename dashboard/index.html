@@ -76,6 +76,7 @@ input:checked{background:#22b89c}input:checked:before{transform:translateX(14px)
 :is(#m8Pipeline,#m82Pipeline,#m9Pipeline) .bar{margin:10px 0 7px}
 :is(#m8Metrics,#m82Metrics,#m9Metrics):not(:empty){margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr))}
 :is(#m8Metrics,#m82Metrics,#m9Metrics) strong{color:var(--mint)}
+#m9Metrics.final:not(:empty){grid-template-columns:minmax(0,1fr)}
 .stage{position:relative;padding:14px 15px;color:var(--dim)}
 .stage:not(:last-child):not(:nth-child(6n)):after{content:"";position:absolute;left:100%;top:50%;width:17px;background:#35455c;height:1px}
 .stage.running{border-color:#487bc0;background:linear-gradient(125deg,#193453,#111e31);box-shadow:inset 0 1px #79b8ff29}
@@ -390,6 +391,8 @@ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${ti
    <p class="sub">${note}</p></article>`;
 
 function prepareM9(){
+ // A verified local assessment takes precedence over a pre-reboot SSH snapshot.
+ if(state.local?.m9_eval)return;
  for(const [key,run] of Object.entries(remote?.m9||{}))runs[key]=run;
  if(!live||!/^(m9|stage9)_/.test(live.name))return;
  // Reloading the HTML must also work with the already-running M8 collector.
@@ -430,12 +433,43 @@ function prepareM9(){
  if(m9Names[live.m9key]&&(live.running||live.history.length||live.complete))delete runs[live.m9key];
 }
 
+function m9FinalTables(report,retention){
+ const labels={val_len256:'验证 ≤ 256',val_len384:'验证 ≤ 384',test_len256:'测试 ≤ 256',
+   test_len384:'测试 ≤ 384',pcdes_583:'PCDes 583',pcdes_570:'PCDes 570（严格）',retention_m9:'保留集'};
+ const reconstruction=[],retrieval=[];
+ const change=v=>Number.isFinite(v)?'<span class="'+(v>=0?'gain':'drop')+'">'+(v>0?'+':'')+fixed(v,2)+'</span>':'—';
+ for(const [key,label] of Object.entries(labels)){
+   const m=report.reconstruction[key];
+   if(m)reconstruction.push([label,size(m.exact_count)+' / '+size(m.count),'<strong>'+pct(m.exact_match)+'</strong>',
+     pct(m.validity),pct(m.uniqueness),pct(m.novelty),fixed(m.maccs_fts),fixed(m.rdk_fts),fixed(m.morgan_fts),
+     fixed(m.fcd),fixed(m.bleu2),fixed(m.bleu4),fixed(m.levenshtein,2)]);
+   const r=key==='retention_m9'?retention:report.retrieval[key];
+   if(!r)continue;
+   const delta=report.comparison_m7_2_v4[key]?.delta_pp;
+   const recalls=dir=>[1,5,10].map(k=>pct(r[dir+'_r@'+k])).join(' / ');
+   retrieval.push([label,size(r.count),recalls('t2m'),change(delta?.t2m),recalls('m2t'),change(delta?.m2t),
+     fixed(r.mean_pos_cos),fixed(r.mean_neg_cos),size(r.oov_rows)]);
+ }
+ const {dims,counts,online_bit_exact_rows}=report.text_cache;
+ const cache='M9-2 文本缓存 · FP16 · 投影 '+size(dims.e_text)+' 维'+(dims.pooled?'，池化 '+size(dims.pooled)+' 维':'')+
+   ' · 训练 '+size(counts.train_no_leak)+'，外部 '+size(counts.external)+'，验证 '+size(counts.val)+'，保留 '+size(counts.retention)+
+   ' · 验证集逐位一致 '+size(online_bit_exact_rows)+' 条';
+ return table('分子重建 · 选定的 EMA 权重',['范围','精确匹配 / 总数','精确匹配率','有效率','唯一率','新颖率',
+   'MACCS','RDK','Morgan','FCD ↓','BLEU-2','BLEU-4','编辑距离 ↓'],reconstruction,
+   '输入为分子而非文本。新颖率以无标签训练池为参照；PCDes 仅评估严格子集的重建。')+
+   table('双向检索 · R@1 / 5 / 10',['范围','样本','文本 → 分子','较 v4（百分点）','分子 → 文本','较 v4（百分点）',
+     '正对余弦','负对余弦','含未知词元的行数'],
+     retrieval,'仅比较相同候选集的 R@1。两个 PCDes 子集独立排名，保留集不参与选型。<br>'+cache);
+}
+
 function m9Comparison(){
+ const final=state.local?.m9_eval;
  const active=live?.m9key;
  const stage=key=>active===key&&!runs[key]?live:runs[key];
  $('m9').hidden=!Object.keys(m9Names).some(stage);
  if($('m9').hidden)return;
- $('m9Note').textContent=active==='stage9_m9_1'&&live.running?'正在评估选定权重':'以 ChEBI 验证集（长度 ≤ 384）选型 · 保留集不参与';
+ $('m9Note').textContent=final?'本地评估已校验 · 仅按 ChEBI 验证集（长度 ≤ 384）选型':
+   active==='stage9_m9_1'&&live.running?'正在评估选定权重':'以 ChEBI 验证集（长度 ≤ 384）选型 · 保留集不参与';
  $('m9Pipeline').innerHTML=Object.entries(m9Names).map(([key,title])=>{
    const r=stage(key),running=active===key&&live.running,corpus=key==='stage9_corpus';
    const status=r?.complete?'completed':running?(state.colab.online?'running':'stale'):r?'snapshot':'pending';
@@ -452,7 +486,7 @@ function m9Comparison(){
      value=row?.epoch!=null?phase+' · 第 '+size(row.phase_epoch??row.epoch)+' 轮':'准备训练';
      if(p?.total_batches)detail+='<div class="bar"><i style="width:'+widthPct(100*p.batch/p.total_batches)+'"></i></div>'+
        '<p>批次 '+size(p.batch)+' / '+size(p.total_batches)+' · 损失 '+fixed(p.loss)+'</p>';
-     detail+='<p>'+(r.complete?'选中模型':'最近验证')+' · '+(vae?'精确率 '+pct(m.exact_match)+' · Morgan '+fixed(m.morgan_fts):
+     detail+='<p>'+(r.complete?'选中模型'+(r.best_epoch?'（总第 '+size(r.best_epoch)+' 轮）':''):'最近验证')+' · '+(vae?'精确匹配率 '+pct(m.exact_match)+' · Morgan '+fixed(m.morgan_fts):
        '文→分 R@1 '+pct(m['t2m_r@1'])+' · 分→文 '+pct(m['m2t_r@1']))+'</p>';
      if(vae&&m.active_dims!=null)detail+='<p>活跃维度 '+size(m.active_dims)+' / 2,048</p>';
      if(!vae&&r.backbone){
@@ -464,6 +498,11 @@ function m9Comparison(){
    return !corpus&&r?.history.length?'<button class="stage '+status+'" data-run="'+(r===live?':live':key)+'" title="查看训练曲线">'+info+'</button>':
      '<article class="stage '+status+'">'+info+'</article>';
  }).join('');
+ $('m9Metrics').className=final?'m5Grid final':'m5Grid';
+ if(final){
+   $('m9Metrics').innerHTML=m9FinalTables(final,stage('stage9_align_v5').panels.retention_m9);
+   return;
+ }
  const labels={val_len256:'验证 ≤ 256',val_len384:'验证 ≤ 384',retention_m9:'保留集'};
  const rows=(key,fields)=>Object.entries(labels).flatMap(([split,label])=>{
    const panel=stage(key)?.panels?.[split];

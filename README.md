@@ -25,9 +25,25 @@ exclude the full ChEBI validation and test panels, all identifiable structures
 in the official PCDes test range, and both retention panels. Neither full
 InChIKeys, connectivity blocks nor known CIDs overlap the deny-list.
 
-The native 384-token VAE and the v5 aligner select checkpoints on validation
-only. [Corpus counts and comparison panels](docs/RESULTS.md#m9-1--representation-learning)
-are reported separately from the M8 generation results below.
+**PerceiverChemVAE-XL** reconstructed 3,190 of 3,290 ChEBI test molecules
+at the native 384-token limit (96.96% Exact, 100% valid). **BiomedBERT-large
+Align v5** retrieved the paired molecule first for 78.97% of descriptions on
+that panel and 45.96% on the strict 570-way zero-shot PCDes panel.
+
+| Evaluation panel | Reconstruction Exact | Text → molecule R@1 | Molecule → text R@1 |
+|:--|--:|--:|--:|
+| ChEBI validation ≤256 | 97.13% | 79.54% | 77.79% |
+| ChEBI validation ≤384 | 96.72% | 79.39% | 77.74% |
+| ChEBI test ≤256 | 97.46% | 78.95% | 77.85% |
+| ChEBI test ≤384 | 96.96% | 78.97% | 77.84% |
+| PCDes 583 | Not evaluated | 45.63% | 45.97% |
+| PCDes 570 | 96.14% | 45.96% | 46.49% |
+
+Both models were selected on ChEBI validation ≤384 alone. Relative to
+M7-2 v4, text-to-molecule R@1 rose by 8.13 percentage points on the
+matched ChEBI test ≤256 panel and 8.59 points on PCDes 570.
+[Full metrics and limitations](docs/RESULTS.md#m9-1--representation-learning)
+are separate from the M8 generation results below.
 
 ## M8-2 · Does the generator use its molecular bridge?
 

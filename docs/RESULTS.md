@@ -19,7 +19,61 @@ The canonical 256-token panels retain the M7-2 denominators of 3,274
 validation and 3,273 test rows. Native 384-token panels contain 3,289 and
 3,290, respectively. Token coverage exceeds 99.99% in both; six rows on
 each panel contain an unknown token. They are not removed from scoring.
-These are corpus measurements, not reconstruction or retrieval scores.
+
+### PerceiverChemVAE-XL reconstruction
+
+The epoch-10 EMA reconstructed **3,190 of 3,290 ChEBI test structures**
+at the native 384-token limit. All 2,048 latent coordinates were active.
+The input is the reference molecule, not a caption. Novelty is measured
+against the 1,050,375 training structures; it does not measure the discovery
+of new molecules. All five panels had zero truncations.
+
+| Panel | Exact / total | Exact | Valid | Unique | Novel | MACCS | RDK | Morgan | FCD ↓ |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| ChEBI validation ≤256 | 3,180 / 3,274 | 97.13% | 99.97% | 99.85% | 99.79% | 0.9960 | 0.9925 | 0.9902 | 0.00795 |
+| ChEBI validation ≤384 | 3,181 / 3,289 | 96.72% | 99.97% | 99.82% | 99.76% | 0.9958 | 0.9920 | 0.9885 | 0.00829 |
+| ChEBI test ≤256 | 3,190 / 3,273 | 97.46% | 100% | 99.82% | 99.76% | 0.9964 | 0.9913 | 0.9902 | 0.00734 |
+| ChEBI test ≤384 | 3,190 / 3,290 | 96.96% | 100% | 99.82% | 99.73% | 0.9962 | 0.9907 | 0.9882 | 0.00829 |
+| PCDes strict | 548 / 570 | 96.14% | 100% | 100% | 100% | 0.9973 | 0.9932 | 0.9907 | 0.05938 |
+
+The larger context admitted 15 additional validation and 17 additional
+test structures. The exact counts rose by one and zero, respectively.
+The aggregate rates therefore do not establish reliable reconstruction
+of long molecules. Both validation panels had one invalid reconstruction.
+
+### BiomedBERT-large Align v5 retrieval
+
+The selection criterion was the mean of the two validation-384 R@1
+values, evaluated before rounding. Hard-negative epoch 20 scored **78.56%**.
+Each query ranks all candidates in its panel. Both PCDes panels were
+excluded from M9 training and selection. The strict panel uses the
+corresponding 570 embeddings from the 583-way evaluation and reranks
+them against one another.
+
+| Panel | Candidates | Text → molecule R@1 / 5 / 10 (%) | Molecule → text R@1 / 5 / 10 (%) |
+|:--|--:|--:|--:|
+| ChEBI validation ≤256 | 3,274 | 79.54 / 95.24 / 96.92 | 77.79 / 95.05 / 97.07 |
+| ChEBI validation ≤384 | 3,289 | 79.39 / 95.23 / 96.93 | 77.74 / 95.04 / 97.08 |
+| ChEBI test ≤256 | 3,273 | 78.95 / 95.60 / 97.46 | 77.85 / 95.66 / 97.65 |
+| ChEBI test ≤384 | 3,290 | 78.97 / 95.62 / 97.48 | 77.84 / 95.65 / 97.66 |
+| PCDes paired-disjoint | 583 | 45.63 / 68.44 / 75.30 | 45.97 / 69.64 / 75.99 |
+| PCDes strict | 570 | 45.96 / 68.77 / 75.44 | 46.49 / 70.00 / 76.49 |
+
+On identical candidate panels, v5 improved both retrieval directions
+relative to M7-2 v4. Changes are percentage points against the published
+v4 percentages. The two columns in each pair are text → molecule and
+molecule → text, respectively.
+
+| Panel | v4 R@1 (%) | v5 R@1 (%) | Change (pp) |
+|:--|--:|--:|--:|
+| ChEBI test ≤256 | 70.82 / 71.40 | 78.95 / 77.85 | +8.13 / +6.45 |
+| PCDes 583 | 37.22 / 40.48 | 45.63 / 45.97 | +8.41 / +5.49 |
+| PCDes 570 | 37.37 / 41.05 | 45.96 / 46.49 | +8.59 / +5.44 |
+
+The training corpus, exclusion rules, VAE and text encoder all changed.
+The comparison does not isolate the contribution of any single change.
+PCDes is zero-shot for these models, not a previously unreported benchmark.
+Neither reconstruction nor retrieval is a text-to-SMILES generation score.
 
 ## M8-2 · Dual-space generation
 

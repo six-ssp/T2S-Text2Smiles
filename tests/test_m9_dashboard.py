@@ -1,5 +1,6 @@
 """M9 telemetry fixtures: no SSH, remote data, dashboard process or port."""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -110,3 +111,63 @@ if(!dom.m9Metrics.innerHTML.includes("80.00%")||dom.m9Metrics.innerHTML.includes
   throw Error("mixed panels");
 """
     subprocess.run(["node"], input=js.encode(), check=True)
+
+
+def test_m9_final_scores_require_verified_archive_and_do_not_replace_validation(tmp_path):
+    path = tmp_path / "m9_1"
+    path.mkdir()
+    sums = {name: hashlib.sha256(name.encode()).hexdigest() for name in
+            ("vae_xl_best.pt", "align_v5_best.pt", "latent_stats.pt", "vocab_selfies_m9.json")}
+
+    def publish(name, data):
+        raw = json.dumps(data).encode()
+        (path / name).write_bytes(raw)
+        sums[name] = hashlib.sha256(raw).hexdigest()
+
+    counts = dict(val_len256=3274, val_len384=3289, test_len256=3273, test_len384=3290,
+                  pcdes_583=583, pcdes_570=570)
+    clean = dict(inchikeys=0, connectivity=0, cids=0)
+    publish("manifest.json", dict(complete=True, paired_count=64, unlabeled_count=60,
+                                  split_counts=counts, overlap=dict(paired=clean, unlabeled=clean),
+                                  sha256={"vocab_selfies_m9.json": sums["vocab_selfies_m9.json"]}))
+    publish("vae_metrics.json", dict(training_complete=True, val_len384=dict(exact_match=.96)))
+    publish("align_metrics.json", dict(complete=True, val_len384=_align(3289, .72),
+                                       retention_m9=_align(512, .31)))
+    final = dict(complete=True, smoke=False, retuned=False, manifest_sha256=sums["manifest.json"],
+                 vae_sha256=sums["vae_xl_best.pt"], align_sha256=sums["align_v5_best.pt"],
+                 stats_sha256=sums["latent_stats.pt"], vae_metrics_sha256=sums["vae_metrics.json"],
+                 align_metrics_sha256=sums["align_metrics.json"],
+                 retrieval={k: _align(n, .44 if k.startswith("pcdes") else .72) for k, n in counts.items()},
+                 reconstruction={k: dict(count=n, exact_match=.96) for k, n in counts.items() if k != "pcdes_583"},
+                 comparison_m7_2_v4={"pcdes_570": dict(delta_pp=dict(t2m=6.63, m2t=-1.25))},
+                 text_cache=dict(dims=dict(e_text=512, pooled=1024), online_bit_exact_rows=3289,
+                                 counts=dict(train_no_leak=4, external=60, val=3289, retention=512)))
+    publish("eval_m9_1.json", final)
+    assert dash.load_artifacts(tmp_path)["m9_eval"] is None
+
+    def seal():
+        (path / "SHA256SUMS").write_bytes("".join(f"{h}  {name}\n" for name, h in sums.items()).encode())
+
+    seal()
+    local = dash.load_artifacts(tmp_path)
+    assert not local["errors"] and local["m9_eval"]["retrieval"]["pcdes_570"]["count"] == 570
+    assert local["runs"][dash.M9_ALIGN]["summary"]["t2m_r@1"] == .72
+    if shutil.which("node"):
+        js = dash.INDEX.read_text(encoding="utf8").split("<script>")[1].split("function prepareM82()")[0]
+        js += "\nstate={local:" + json.dumps(local) + """};
+const dom={},document={getElementById:id=>dom[id]??={}};
+runs={...state.local.runs};remote={m9:{stage9_align_v5:{complete:false}}};
+prepareM9();m9Comparison();
+for(const v of ["测试 ≤ 384","3,290","PCDes 583","PCDes 570（严格）","44.00%","+6.63","-1.25",
+                "保留集","31.00%","验证集逐位一致 3,289 条"]){
+  if(!dom.m9Metrics.innerHTML.includes(v))throw Error(v);
+}
+if(!dom.m9Pipeline.innerHTML.includes("72.00%"))throw Error("lost validation headline");
+"""
+        subprocess.run(["node"], input=js.encode(), check=True)
+    publish("eval_m9_1.json", dict(final, active_dims=2048))
+    assert dash.load_artifacts(tmp_path)["m9_eval"] is None  # stale SHA256SUMS
+    final["retrieval"]["pcdes_570"]["count"] = 583
+    publish("eval_m9_1.json", final)
+    seal()
+    assert dash.load_artifacts(tmp_path)["m9_eval"] is None  # wrong panel even with fresh hashes
