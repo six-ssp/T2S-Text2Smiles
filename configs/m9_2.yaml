@@ -1,0 +1,50 @@
+seed: 42
+max_mol_len: 384
+length_penalty: 0.6
+batch_size: 128
+replay_fraction: 0.15
+lambda_anchor: 0.20
+chem_drop_prob: 0.10
+ema_decay: 0.999
+grad_clip: 1.0
+warmup_fraction: 0.05
+weight_decay: 0.01
+checkpoint_threshold_mib: 69632
+log_every: 50
+save_every: 800
+deep_save_every: 150
+retention_nll_tolerance: 0.15
+phases:
+  broad:
+    epochs: 4
+    p_aug: 0.40
+    label_smoothing: 0.03
+    validate: [1, 2, 3, 4]
+    retention: [1, 2, 3, 4]
+    lr_text: 2.5e-5
+    min_lr_text: 6.0e-6
+    lr_dec: 2.5e-4
+    min_lr_dec: 4.0e-5
+  deep:
+    epochs: 42
+    # first epoch, probability of noncanonical spelling, text shuffle, smoothing
+    stages:
+      - [1, 0.60, 0.25, 0.03]
+      - [31, 0.15, 0.0, 0.015]
+      - [35, 0.15, 0.0, 0.0]
+      - [37, 0.05, 0.0, 0.0]
+    validate: [1, 5, 10, 15, 20, 25, 30, 34, 38, 42]
+    retention: [10, 20, 30, 38, 42]
+    lr_text: 1.5e-5
+    min_lr_text: 1.0e-6
+    lr_dec: 1.5e-4
+    min_lr_dec: 5.0e-6
+oof:
+  epochs: 20
+  stages:
+    - [1, 0.60, 0.25, 0.03]
+    - [17, 0.15, 0.0, 0.015]
+    - [19, 0.05, 0.0, 0.0]
+  beam: 16
+  per_fold: 4096
+  slots: 1024
