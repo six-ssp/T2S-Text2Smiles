@@ -15,6 +15,15 @@
 
 </div>
 
+## M9-2 · Native-384 text-to-molecule generation
+
+The [M9-2 protocol](docs/M9_2_RUN.md) couples a live BiomedBERT-large
+encoder with a 64-slot molecular bridge and a native 384-position decoder.
+The sealed Broad population contains 1,075,000 pairs; Deep admits 26,155
+ChEBI rows after the full-key and vocabulary audit. The [generation
+report](docs/M9_2_METRICS.md) separates unaided generation, frozen v5
+reranking and matched cross-encoders from reconstruction and retrieval.
+
 ## M9-1 · Native-384 representation learning
 
 The [M9-1 protocol](docs/M9_1_RUN.md) separates molecular reconstruction

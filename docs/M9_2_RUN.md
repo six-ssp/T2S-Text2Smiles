@@ -42,3 +42,51 @@ states use the separate remote system SSD at `/root/t2s_m9_2_rolling` via
 stable `latest.pt` links. Save by atomic replacement on that same device;
 keep winners, banks, caches, reports and all data under WORK_ROOT. Check
 both devices before saves. No system-drive writes on the Windows client.
+
+## Execution
+
+Use the pinned M9-1 A800 snapshot, no online model resolution. The
+production entry point is `bash scripts/a800_job.sh run m92_suite 'bash
+scripts/m9_2_run.sh all'` from WSL after local tests and
+`bash scripts/a800_job.sh sync`. The split launch used here was:
+
+```bash
+bash scripts/a800_job.sh run m92_enum 'export HF_HUB_OFFLINE=1; python scripts/prepare_m9_2_enum.py'
+bash scripts/a800_job.sh run m92_sft 'export HF_HUB_OFFLINE=1; python scripts/train_m9_2.py --auto-resume'
+bash scripts/a800_job.sh run m92_pytest 'export HF_HUB_OFFLINE=1; export CUDA_VISIBLE_DEVICES=; python -m pytest -q && python scripts/m9_2_verifier.py --audit-inputs'
+bash scripts/a800_job.sh run m92_suite 'export HF_HUB_OFFLINE=1; bash scripts/m9_2_run.sh after-sft'
+tmux new-session -d -s m92_pull 'bash scripts/watch_m9_2.sh --prune-latest >>.venv/m92_watch.log 2>&1'
+```
+
+The A800 suite checks prerequisite exit files before fold A. Every command
+is logged to `$WORK_ROOT/logs/m92_*.log` with sibling `.exit` files. Use
+`bash scripts/a800_job.sh status m92_sft` and `... status m92_suite`.
+After a disconnect repeat the interrupted stage with the same code and
+auto-resume, not a different seed. Never delete the weights lock for a
+retry. Each search has a hashed chunk cursor. The script reloads the
+same lock and reuses published prediction traces.
+
+The preflight used 128 × 1, projected 55,945.50 MiB including optimizer
+moments, below the 68 GiB checkpointing trigger. Effective batch is 128
+except the final partial update. The FP32 restart bundle includes AdamW,
+EMA, scaler, scheduler, RNG, phase and exact next batch. Data and replay
+order are reconstructed deterministically. An interrupted synthetic run
+matched uninterrupted model and EMA tensors exactly. Frozen canonical
+anchors are evaluated with the selected XL EMA, never a random view.
+
+The verifier uses fixed epoch 3, 16 lists per update, frozen embeddings and
+four bottom encoder layers. It inherits M7-2's unscaled eight-way softmax
+loss plus 0.20 times the mean margin-0.50 hinge. Both arms use the same
+Large pretraining, group hashes, initialization and shuffled orders. The
+v2 suffix inside the collator denotes the tag-free descriptor *layout*,
+not a reused checkpoint. Group negatives are checked against both retention
+panels and the ChEBI/PCDes full-key deny union. OOF restart deletion is
+conditional on rereading the mined bank and group digests.
+
+The WSL watcher exports only after suite exit 0. To retry manually run
+`bash scripts/pull_m9_2.sh --prune-latest`. Compare local and remote
+inventories twice and verify `SHA256SUMS` on E: before pruning rolling
+states under the training locks. Keep Broad and final winners on the A800.
+No datasets, prompt banks, group lists or optimizer states are exported.
+For rollback, use the original checkout at `b1ad6b6` in a separate E:
+worktree; it requires no changes to historical checkpoints or to port 8765.

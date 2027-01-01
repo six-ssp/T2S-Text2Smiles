@@ -1,5 +1,14 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M9-2 · Generation study
+
+The [preregistered run](M9_2_RUN.md) retains the strict Broad firewall and
+admits 5,698 additional ChEBI rows for Deep under a full-InChIKey rule.
+The [metrics ledger](M9_2_METRICS.md) distinguishes the two ChEBI
+denominators and the nested PCDes panels. No M9-1 reconstruction or
+retrieval percentage is a text-to-SMILES result. Historical exposure:
+`test_previously_seen: true`.
+
 ## M9-1 · Representation learning
 
 The [M9-1 audit](M9_1_RUN.md) retained 1,075,000 text–molecule pairs
