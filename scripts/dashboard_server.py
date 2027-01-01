@@ -1674,8 +1674,10 @@ def pipeline_progress(p, stage, reports, active, complete, fresh):
     times = [s["remaining_sec"] for s in stages]
     if decoding:
         p.update(phase_pct=stages[stage]["progress_pct"], phase_eta_sec=stages[stage]["remaining_sec"])
+    # Completion is an observed state, not an estimate from floating-point durations.
+    percent = 100.0 if complete else sum(s["progress_pct"]*w for s, w in zip(stages, weights))/sum(weights)
     p.update(stage=M92_PLAN[stage][0], pipeline_stages=stages,
-             pipeline_pct=sum(s["progress_pct"]*w for s, w in zip(stages, weights))/sum(weights),
+             pipeline_pct=max(0.0, min(100.0, percent)),
              pipeline_eta_sec=sum(times) if None not in times else None)
 
 
