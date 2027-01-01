@@ -146,6 +146,92 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  .charts{grid-template-columns:1fr}.chart{padding:16px}.stage h3{margin-top:7px}
  .sectionhead{flex-direction:column}.sectionhead .row,select{width:100%}#runInfo{gap:8px}
 }
+/* Executive view: current state, comparable results, then drill-down. */
+#healthAlert{color:#ffb1b9;border:1px solid #8e3d4b;background:#3b1822;border-radius:10px;padding:11px 16px;margin-bottom:12px;overflow-wrap:anywhere}
+#progressHero{padding:19px 22px 13px;border-color:#295456;background:linear-gradient(115deg,#103032,#101e2c 57%,#122337);border-radius:15px 15px 0 0}
+#liveHeadline,.board>.between,#estimateNote{flex-wrap:wrap}
+#liveHeadline>div{min-width:0;overflow-wrap:anywhere}
+#liveHeadline h2{font-size:22px;letter-spacing:0}
+#liveHeadline .row{gap:10px 16px}
+#liveHeadline .sub{margin-top:4px}
+#liveHeadline strong,#kpiStrip strong{display:block;font:600 clamp(20px,1.8vw,28px)/1.35 var(--mono);letter-spacing:-.9px}
+#liveHeadline .finish{border-left:1px solid #355363;padding-left:20px}
+#liveHeadline strong,.accent,.step-running b{color:var(--mint)}
+#liveBars,#liveSteps,#kpiStrip,.overviewGrid{display:grid;gap:14px}
+#liveBars{grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(16px,3vw,54px);margin:16px 0}
+#liveBars b{font:600 17px var(--mono)}
+#liveBars .bar{height:7px;margin:7px 0}
+#liveBars>div:nth-child(2) i{background:var(--purple)}
+#liveBars>div:last-child i,.accent .bar i,.step-done .bar i{background:var(--mint)}
+#liveSteps{grid-template-columns:repeat(5,minmax(0,1fr));list-style:none;padding:0;gap:6px;margin:0}
+#liveSteps li{display:grid;grid-template-rows:auto 1fr auto;gap:5px;color:var(--dim);font-size:12px;border:1px solid #34445388;border-radius:9px;background:#0b151fa8;padding:9px 11px}
+#liveSteps .step-running{color:var(--fg);border-color:#40978b;background:#19474170}
+#liveSteps .step-done{color:#9ed4cc}
+#liveSteps b{font:600 12px var(--mono)}
+#liveSteps:empty,#estimateNote:empty{display:none}
+#estimateNote{margin-top:10px}
+#telemetry{border-radius:0 0 14px 14px;border-top:0;padding:12px 0}
+#telemetry .reading,#gpu{font-size:15px}
+#kpiStrip{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:14px}
+#kpiStrip article,.board{padding:15px 17px}
+#kpiStrip h3{font-size:13px;color:var(--dim);letter-spacing:0}
+#kpiStrip strong{margin:6px 0 4px}
+#kpiStrip strong small{font:13px var(--mono);margin-left:7px}
+#kpiStrip p{font-size:12px;line-height:1.75;color:#b9c9da;overflow-wrap:anywhere}
+#kpiStrip article:first-child{border-color:#2b635e;background:linear-gradient(135deg,#103432,#111f2b)}
+#kpiStrip .gap{color:var(--gold)}
+.overviewGrid{grid-template-columns:minmax(0,.94fr) minmax(0,1.06fr);align-items:start}
+.board>.between{margin:0 0 11px}
+.board p{margin-top:11px;line-height:1.7}
+.gapRow{display:grid;grid-template-columns:minmax(140px,1.2fr) minmax(50px,1.4fr) 54px 128px;align-items:center;gap:10px;padding:6px 7px;font-size:13px}
+.gapRow span:first-child{overflow-wrap:anywhere}
+.gapRow small{display:block}
+.gapRow .bar{height:9px;background:#243242}
+.gapRow:not(.accent) i{background:#7496bd}
+.gapRow b{text-align:right;font:600 13px var(--mono)}
+.gapRow .pill{justify-self:end}
+.gapRow.accent,#generations tr.best{background:#29e2b512;color:var(--mint);font-weight:600;border-radius:7px}
+.board :is(th,td){padding:9px 7px;font-size:12px}
+#generations td:first-child,.sources td{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif}
+#generations td:nth-child(2){background:linear-gradient(to right,#42dfbf16 var(--exact),transparent var(--exact));font-weight:bold}
+#generations th{vertical-align:bottom}
+#generations .best td:nth-child(2){background-color:#42dfbf12}
+summary{cursor:pointer;color:var(--blue);font-size:13px}
+summary:hover{color:var(--mint)}
+.sources{margin-top:12px}.sources[open]>summary{margin-bottom:10px}
+#currentHeading{border-bottom:1px solid var(--line);padding-bottom:10px}
+#currentHeading[hidden]{display:none}
+#archive{margin-top:22px}
+#archive>summary{padding:15px 18px;background:#132233;border:1px solid #293e53;border-radius:12px;font-size:15px}
+#archive>summary span{margin-left:12px}
+#m92Charts:not(:empty),#representationCharts:not(:empty){margin-top:14px}
+#representationCharts,#m92Charts .charts{grid-template-columns:repeat(2,minmax(0,1fr))}
+#m92Charts .chart:last-child:not(:only-child){grid-column:auto}
+#m92Charts .chart:only-child{grid-column:1/-1}
+#representationCharts .plot{height:155px}
+#m92Pipeline{grid-template-columns:repeat(3,minmax(0,1fr))}
+#m92Pipeline .stage h3{margin-top:5px}
+@media(max-width:1260px){
+ .overviewGrid{grid-template-columns:1fr}
+ #kpiStrip article,.board{padding:13px}
+ .gapRow{grid-template-columns:205px 1fr 60px 130px}
+}
+@media(max-width:1000px){
+ #kpiStrip,#m92Pipeline{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #liveSteps{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+ #progressHero{padding:16px}
+}
+@media(max-width:700px){
+ #liveBars,#kpiStrip,#m92Pipeline,#representationCharts,#m92Charts .charts{grid-template-columns:minmax(0,1fr)}
+ #liveBars{gap:12px}
+ #liveHeadline .finish{padding-left:12px}
+ #liveSteps{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #liveSteps li{padding:7px}
+ .gapRow{grid-template-columns:1fr 55px auto;gap:5px;padding:7px 3px}
+ .gapRow .bar{grid-row:2;grid-column:1/-1;height:5px}
+ .gapRow .pill{padding:1px 5px}
+ #archive>summary span{margin:3px 0 0;display:block}
+}
 </style>
 </head>
 <body>
@@ -175,6 +261,13 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <button id="refresh"><svg class="icon"><use href="#sync"/></svg>立即刷新</button>
  </div>
 </header>
+<div id="healthAlert" role="alert" hidden></div>
+<section class="panel" id="progressHero" aria-label="实时进度与动态预计完工时间">
+ <div id="liveHeadline" class="between"></div>
+ <div id="liveBars"></div>
+ <ol id="liveSteps" aria-label="流水线阶段"></ol>
+ <div id="estimateNote" class="between sub"></div>
+</section>
 <section class="panel" id="telemetry" aria-label="系统监控">
  <div class="stat"><span class="pill" id="status">连接中</span><div id="gpu">—</div></div>
  <div class="stat"><div class="label"><svg class="icon"><use href="#pulse"/></svg>GPU 利用率</div><div class="reading" id="util">—</div></div>
@@ -185,19 +278,44 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
  <div class="stat" id="disks"></div>
 </section>
 <div id="network" role="alert" class="notice"></div><div id="notice" class="notice" role="status"></div>
+<section id="overview" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>基线差距与代际攀升总览</h2>
+ <span class="sub">ChEBI-20 · 历史可比集 3,273 条 · pp 表示百分点</span></div>
+ <div id="kpiStrip"></div>
+ <div class="overviewGrid">
+  <article class="panel board">
+   <div class="between"><h3>论文基线差距 · Exact Match ↑</h3><span class="sub">T2S − 论文报道值</span></div>
+   <div id="gapBars"></div>
+   <p class="sub">T2S 使用规范异构 SMILES。部分论文按 InChI 判断，训练监督、筛选与样本分母也有差异。色标只表示数值差，不代表同协议下的显著优势。</p>
+   <details class="sources"><summary>查看论文来源与评估口径</summary><div class="tableBox" id="protocols"></div></details>
+  </article>
+  <article class="panel board">
+   <div class="between"><h3>我们自身代际演进 M3 → M9</h3><span class="sub">同一行对应同一生成方案</span></div>
+   <div class="tableBox" id="generations"></div>
+   <p class="sub">ChEBI 列均为 3,273 条；Morgan 为位指纹相似度。Oracle@16 是候选覆盖率，不是首选命中率。PCDes 570 为严格零样本子集，R@1 为文→分检索。破折号表示无可比值。</p>
+   <p class="sub">每代展示代表方案；M9-1 仅做表征学习。M9-2 取四条验证锁定规则在 3,273 条上的最高观察值，其他列沿用同一规则，不据此调参。测试集历史上已使用。</p>
+  </article>
+ </div>
+</section>
+<div class="sectionhead" id="currentHeading"><h2 class="heading"><svg class="icon"><use href="#pulse"/></svg>当前活跃代 · M9 实时训练曲线</h2>
+ <span class="sub">训练与验证指标独立于锁定终评</span></div>
 <section id="m92" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-2 · 双空间分子生成 Large</h2>
  <span class="sub" id="m92Note"></span></div>
  <div id="m92Pipeline"></div>
+ <div id="m92Charts"></div>
  <div class="m5Grid" id="m92Metrics"></div>
 </section>
 <section id="m9" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-1 · 原生 384 分子重建与双向检索</h2>
  <span class="sub" id="m9Note"></span></div>
  <div id="m9Pipeline"></div>
+ <div class="charts" id="representationCharts"></div>
  <div id="m9Charts"></div>
- <div class="m5Grid" id="m9Metrics"></div>
+ <details class="sources"><summary>查看 M9-1 重建、检索与保留集明细</summary><div class="m5Grid" id="m9Metrics"></div></details>
 </section>
+<details id="archive">
+<summary>历史归档 · M8-2 / M8-1 / M7 / M6 / M5 / M0–M4 <span class="sub">训练曲线、消融实验与阶段对比</span></summary>
 <section id="m82" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M8-2 · 双空间生成与折外偏好优化</h2>
  <span class="sub" id="m82Note"></span></div>
@@ -263,6 +381,7 @@ footer{color:var(--muted);font-size:12px;padding:18px 1px}
 </section>
 <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#grid"/></svg>阶段对比</h2><span class="sub">最终评估或最近一次验证 · 文本到分子的检索召回率</span></div>
 <div class="panel tableBox"><table><thead><tr><th>任务 / 评估范围</th><th>轮次</th><th>损失</th><th>精确重建率 (Exact Match)</th><th>指纹相似度 (Morgan FTS)</th><th>指纹相似度 (MACCS FTS)</th><th>有效率</th><th>R@1</th><th>R@5</th><th>R@10</th><th>μ 标准差</th><th>活跃维度</th></tr></thead><tbody id="rows"></tbody></table></div>
+</details>
 <section class="bottom">
  <article class="panel">
  <div class="between"><h2 class="heading"><svg class="icon"><use href="#terminal"/></svg>远程终端日志</h2><label class="toggle"><input id="scroll" type="checkbox" checked>自动滚动</label></div>
@@ -311,7 +430,7 @@ const m8Names={stage8_grpo_tiered:'分层奖励 · 空间与化学',stage8_grpo_
 const m82Names={stage8_2_dualspace_aug:'双空间生成 · SFT',stage8_2_oof_A:'折外挖掘 · A 折',stage8_2_oof_B:'折外挖掘 · B 折',
  stage8_2_rpo:'分层边距 · RPO',stage8_m8_2:'验证锁定与留出评估'};
 const m9Names={stage9_corpus:'语料 · 防泄漏审计',stage9_vae_xl:'分子重建 · PerceiverChemVAE-XL',stage9_align_v5:'双向对齐 · BiomedBERT v5'};
-const stageFor = name => /^(stage9|m9)_/.test(name)?name.replace(/^m9_/,'stage9_'):
+const stageFor = name => /^m92_/.test(name)?'stage9_m9_2':/^(stage9|m9)_/.test(name)?name.replace(/^m9_/,'stage9_'):
   Object.hasOwn(m82Names,name)?name:Object.hasOwn(m8Names,name)?name:/^(m8_1|stage8_m8_1)(_|$)/i.test(name)?'stage8_m8_1':
   /^(m7_2($|_)|stage7_(hybrid_v4_clean|verifier_v2|m7_2|oof))/i.test(name)?'m7_2':
   [...stages,...m7Stages].reverse().find(s=>s[3].test(name))?.[0];
@@ -331,13 +450,13 @@ function telemetry(){
  $('power').textContent=g ? fixed(g.power_w,1)+' W' : '—';
  $('temp').textContent=g ? fixed(g.temperature_c,0)+' °C' : '—';
  $('vram').innerHTML=g ? `${fixed(g.memory_used_mib,0)} <span class="unit">/ ${fixed(g.memory_total_mib,0)} MiB</span>` : '—';
- $('memory').style.width=widthPct(100*g?.memory_used_mib/g?.memory_total_mib);
+ $('memory').style.width=widthPct(g?.memory_total_mib>0?100*g.memory_used_mib/g.memory_total_mib:0);
  $('tmux').textContent=remote?.tmux?.join('、')||(remote?'暂无会话':'—');
  $('disks').innerHTML=Object.entries(state.disks).map(([d,v])=>pill(
    (d==='C:'?'C 盘剩余':d==='E:'?'E 盘剩余':d+' 剩余')+' '+fixed(v.free_gb,1)+' GB',v.status)).join('');
- if(c.host==='a800'&&Number.isFinite(remote?.free_bytes)){
-   const free=remote.free_bytes/2**30;
-   $('disks').innerHTML+=pill('A800 剩余 '+fixed(free,1)+' GiB',free<12?'critical':free<20?'warn':'ok');
+ const free=state.remote_health?.free_gib??(Number.isFinite(remote?.free_bytes)?remote.free_bytes/2**30:null);
+ if(c.host==='a800'&&Number.isFinite(free)){
+   $('disks').innerHTML+=pill('A800 剩余 '+fixed(free,1)+' GiB',free<14?'critical':free<20?'warn':'ok');
  }
  const warnings=state.local.errors.map(e=>'本地数据读取失败：'+e.split(': ')[0]);
  if((state.local.m7_version||0)<2&&!$('m72').hidden)warnings.push('重启看板服务后可核对 M7-2 锁定权重并显示归档指标。');
@@ -396,9 +515,94 @@ const table=(title,headers,rows,note)=>`<article class="panel tableBox"><h3>${ti
    <tbody>${rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>
    <p class="sub">${note}</p></article>`;
 
-function m92Comparison(){
- const names={stage9_2_dualspace_large:'生成器 · 原生 384',stage9_2_oof_A:'折外教师 A',stage9_2_oof_B:'折外教师 B',
+const duration=sec=>{
+ if(!Number.isFinite(sec)||sec<0)return '待估';
+ if(sec<60)return Math.ceil(sec)+' 秒';
+ const minutes=Math.ceil(sec/60);
+ return (minutes>=60?Math.floor(minutes/60)+' 小时 ':'')+(minutes%60)+' 分';
+};
+const percent=v=>Number.isFinite(v)?v.toFixed(2)+'%':'—';
+const signed=v=>Number.isFinite(v)?(v>0?'+':'')+v.toFixed(2)+' pp':'—';
+const meter=v=>`<div class="bar"><i style="width:${widthPct(v)}"></i></div>`;
+
+function liveOverview(){
+ const p=state.progress||{},h=state.remote_health||p.remote_health||{};
+ const alert=$('healthAlert'), warnings=h.alerts||[];
+ alert.hidden=!warnings.length;
+ alert.textContent=warnings.length?'监控告警 · '+[...warnings,h.error].filter(Boolean).join(' · '):'';
+ const pipeline=p.pipeline_stages||[],decoding=p.unit==='prompt';
+ const status=p.complete?'已完成':!p.fresh?'非实时':p.running?'运行中':'等待任务';
+ const run=pipeline.length?'M9-2':p.active_run||hostLabel();
+ const progress=percent(p.pipeline_pct),eta=p.complete?'已完成':duration(p.pipeline_eta_sec);
+ const stamp=p.estimated_finish_local||'—';
+ const speed=Number.isFinite(p.sec_per_batch)?fixed(p.sec_per_batch,3)+(decoding?' 秒/条':' 秒/批'):'等待计时';
+ const count=size(p.batch)+' / '+size(p.steps);
+ const rounds=decoding?'解码 '+count:p.epoch?'第 '+size(p.epoch)+' / '+size(p.planned_epochs)+' 轮':'等待轮次';
+ $('liveHeadline').innerHTML=`<div><div class="row">${pill(status,p.complete||p.fresh&&p.running?'ok':'warn')}
+   <h2>${esc(run)} · ${esc(p.detail||'等待训练快照')}</h2></div>
+   <p class="sub">${esc(p.job)} · ${rounds} · ${speed}${!decoding&&p.sec_per_epoch?' · '+duration(p.sec_per_epoch)+'/轮':''}</p></div>
+   <div class="row"><div><span class="sub">预计剩余</span><strong>${eta}</strong></div>
+   <div class="finish"><span class="sub">动态预计完工 · 北京时间</span><strong>${esc(stamp)}</strong></div></div>`;
+ const bars=[
+   [decoding?'当前解码':'当前轮次',p.batch_pct,(decoding?'已解码 ':'批次 ')+count,duration(p.epoch_eta_sec)],
+   ['当前阶段',p.phase_pct,decoding?(p.stage==='eval'?'锁优与终评':'两折训练与挖掘'):rounds,duration(p.phase_eta_sec)],
+   [pipeline.length?'流水线总进度':'任务进度',p.pipeline_pct,pipeline.length?'按预计工作量加权':'当前阶段',eta]
+ ];
+ $('liveBars').innerHTML=bars.map(([title,v,caption,left])=>`<div>
+  <div class="between">${title}<b>${percent(v)}</b></div>${meter(v)}
+  <div class="between sub"><span>${caption}</span><span>剩余 ${left}</span></div></div>`).join('');
+ const stepLabels={running:p.fresh?'进行中':'上次进度',pending:'待开始',done:'已完成'};
+ $('liveSteps').innerHTML=pipeline.map((s,i)=>`<li class="step-${esc(s.status)}">
+  <div class="between"><b>0${i+1} · ${stepLabels[s.status]}</b><b>${percent(s.progress_pct)}</b></div>
+  <span>${esc(s.label)}</span><small>${s.status==='done'?'已完成':s.status==='running'?'剩余 '+duration(s.remaining_sec):'约 '+duration(s.estimated_duration_sec)}</small></li>`).join('');
+ $('estimateNote').innerHTML=`<span>${pipeline.length?'训练按批次速度外推；挖掘、验证器与终评参考 A800 历史耗时。未计入排队或中断。':'仅估算当前任务；缺少计时或离线时暂停预测。'}</span>
+   ${pill('SSH · '+(h.online?'在线':'离线')+' · 快照 '+(Number.isFinite(h.snapshot_age_sec)?Math.floor(h.snapshot_age_sec)+' 秒前':'时间未知'),h.alert?'critical':'ok')}`;
+ const o=state.overview;
+ $('overview').hidden=!o;
+ if(!o)return;
+ const {best,baselines,next_baseline:next,alignment:a}=o;
+ const compare=baselines.filter(r=>['BioT5','LDMol (报道值)'].includes(r.name)&&r.name!==next?.name);
+ const card=(title,value,lines,cls='')=>`<article class="panel"><h3>${title}</h3><strong class="${cls}">${value}</strong><p>${lines.join('<br>')}</p></article>`;
+ $('kpiStrip').innerHTML=[
+   card('当前最佳 ChEBI Exact',pct(best.exact)+'<small>/ 3,273</small>',[
+     esc(best.name)+' · '+pct(best.full)+' / 3,300',
+     'InChI '+pct(best.inchi)+' · Oracle@16 '+pct(best.oracle),
+     'FCD (3,300) '+fixed(best.full_fcd)+(o.m92?' · M9-2 '+pct(o.m92.exact):' · M9-2 待终评')],'accent'),
+   card('距离下一档论文基线',next?signed(next.delta_pp):'已覆盖',[
+     next?esc(next.name)+' · '+pct(next.exact):'当前对照表内无更高值',
+     ...compare.map(r=>esc(r.name)+' · '+signed(r.delta_pp))],'gap'),
+   card('跨空间对齐突破 · M9-1',pct(a.chebi)+'<small class="accent">'+signed(a.delta_chebi)+'</small>',[
+     'ChEBI 文→分 R@1 · 相对 v4',
+     '零样本 PCDes 570 R@1 '+pct(a.pcdes)+' ('+signed(a.delta_pcdes)+')',
+     'VAE-XL 重构 '+pct(a.vae)+' · 3,273 条']),
+   card(hostLabel()+' 实时状态与预计完工',progress,[esc(p.detail||status)+' · '+status,'预计剩余 '+eta,'北京时间 '+esc(stamp)+' · 动态估算'],'accent')
+ ].join('');
+ const entries=[...baselines,{...best,ours:true}].sort((a,b)=>a.exact-b.exact);
+ const scale=Math.ceil(entries.at(-1).exact*10)/10;
+ $('gapBars').innerHTML=entries.map(r=>{
+   const ahead=r.delta_pp>0;
+   const badge=r.ours?'当前最佳':r.delta_pp===0?'持平':(ahead?'已反超 ':'距目标 ')+signed(r.delta_pp);
+   const label=r.ours?'T2S 当前最佳<small>'+esc(r.name)+' · InChI '+pct(r.inchi)+'</small>':esc(r.name);
+   return `<div class="gapRow ${r.ours?'accent':''}"><span>${label}${r.name==='BioT5'&&!o.m92?'<small>M9-2 冲刺区</small>':''}</span>
+    ${meter(100*r.exact/scale)}<b>${r.ours?pct(r.exact):fixed(r.exact*100,1)+'%'}</b>
+    <span class="pill ${r.ours||ahead?'ok':'warn'}">${badge}</span></div>`;
+ }).join('');
+ $('protocols').innerHTML=`<table><thead><tr><th>论文</th><th>出处</th><th>口径</th></tr></thead><tbody>
+   ${baselines.map(r=>`<tr><td>${esc(r.name)}</td><td>${esc(r.source)}</td><td>${esc(r.protocol)}</td></tr>`).join('')}
+   </tbody></table><p class="sub">来源：docs/M6_RESEARCH.md、docs/RESULTS.md。T2S 按完整 InChIKey 检查 ChEBI 训练与留出集重叠，M8/M9 从科学文本预训练的 BiomedBERT 出发。与 MolT5、BioT5 等的任务监督和语料不同，不能据此判定数据泄漏。</p>`;
+ $('generations').innerHTML=`<table><thead><tr><th>里程碑</th><th>ChEBI<br>Exact</th><th>InChI</th><th>Morgan</th><th>FCD ↓</th>
+  <th>Oracle<br>@16</th><th>PCDes 570<br>Exact</th><th>PCDes 570<br>R@1</th></tr></thead><tbody>
+  ${o.milestones.map(r=>`<tr class="${r.name===best.name?'best':''}"><td>${esc(r.name)}</td>
+    <td style="--exact:${widthPct(100*r.exact/best.exact)}">${pct(r.exact)}</td><td>${pct(r.inchi)}</td>
+    <td>${fixed(r.morgan)}</td><td>${fixed(r.fcd)}</td><td>${pct(r.oracle)}</td>
+    <td>${pct(r.pcdes)}</td><td>${pct(r.recall)}</td></tr>`).join('')}</tbody></table>`;
+}
+
+
+const m92Names={stage9_2_dualspace_large:'生成器 · 原生 384',stage9_2_oof_A:'折外教师 A',stage9_2_oof_B:'折外教师 B',
    stage9_verifier_v3_neuro_symbolic_v3:'验证器 v3 · 组成与立体化学',stage9_verifier_v3_smiles_only_v3:'验证器 v3 · 仅 SMILES',stage9_m9_2:'锁定评估'};
+function m92Comparison(){
+ const names=m92Names;
  const stages={...remote?.m92,...state.local?.m92};
  // Older daemon on 8765: use only named log rows; do not restart the server.
  const rows=(remote?.tail||[]).flatMap(line=>{try{return [JSON.parse(line)]}catch{return []}});
@@ -413,6 +617,34 @@ function m92Comparison(){
      if(r.val_exact_256!=null)stages[k].exact=r.val_exact_256;
    }
  }
+ if(state.progress?.pipeline_stages?.length){
+   active=state.progress.active_run;
+   if(active)stages[active]??=state.progress;
+ }
+ // Keep epoch validation points and the rolling batch window separate from
+ // M9-1. Repeated global steps are one observation, not extra epochs.
+ for(const [key,r] of Object.entries(stages)){
+   if(!runs||!names[key]||key==='stage9_m9_2')continue;
+   const points=new Map();
+   const belongs=v=>v?.run===key||(v?.run==='stage9_verifier_v3'&&key===v.run+'_'+v.arm);
+   const recent=r.complete?[]:[...(live?.history||[]),...rows,live?.progress].filter(belongs);
+   for(const v of [...(r.history||[]),...recent,r]){
+     if(!Number.isFinite(v.epoch)||(!Number.isFinite(v.loss)&&!Number.isFinite(v.loss_ce)&&v.val_exact_256==null))continue;
+     const id=v.global_step??[v.phase,v.epoch,v.batch].join(':');
+     const prev=points.get(id)||{};
+     const point={...prev,...v};
+     for(const panel of ['retention_m7','retention_m9']){
+       point[panel+'_nll']??=v.retention?.[panel]?.nll;
+     }
+     points.set(id,point);
+   }
+   const history=[...points.values()].sort((a,b)=>a.global_step-b.global_step);
+   if(!history.length)continue;
+   const latest=history.at(-1);
+   runs[key]={name:key,m92:true,history,latest,summary:{loss:latest.loss},samples:[],complete:r.complete,
+     progress:!r.complete&&latest.steps?{...latest,total_batches:latest.steps}:null,
+     planned_epochs:key===active?state.progress?.planned_epochs:r.planned_epochs};
+ }
  $('m92').hidden=!Object.keys(stages).length;
  if($('m92').hidden)return;
  const ev=stages.stage9_m9_2||{};
@@ -421,7 +653,7 @@ function m92Comparison(){
  const phases={broad:'广域预训练',deep:'深度微调',val:'验证消融',sealed:'已封存',chebi:'ChEBI 评估',
     pcdes:'PCDes 零样本',probes:'手写探针',complete:'评估完成',prepare:'准备数据'};
  $('m92Pipeline').innerHTML=Object.entries(names).map(([key,label])=>{
-   const r=stages[key],running=live?.running&&active===key;
+   const r=stages[key],running=(state.progress?.running??live?.running)&&active===key;
    const status=r?.complete?'completed':running?(state.colab.online?'running':'stale'):r?'snapshot':'pending';
    const phase=phases[r?.phase]||(key.startsWith('stage9_verifier')?'列表排序':'准备中');
    let body=r?'<h3>'+phase+(r.epoch?' · 第 '+size(r.epoch)+' 轮':'')+'</h3>':'';
@@ -429,8 +661,10 @@ function m92Comparison(){
      size(r.batch)+' / '+size(r.steps)+' · 损失 '+fixed(r.loss)+'</p>';
    if(r?.exact!=null)body+='<p>最近验证 · 256 条 · 精确率 '+pct(r.exact)+'</p>';
    if(r?.decoder)body+='<p>解码方式 · '+esc(r.decoder)+'</p>';
-   return '<article class="stage '+status+'"><span class="between"><b>'+label+'</b>'+
-     pill(status==='running'&&key==='stage9_m9_2'?'评估中':stageLabels[status],status)+'</span>'+body+'</article>';
+   const info='<span class="between"><b>'+label+'</b>'+
+     pill(status==='running'&&key==='stage9_m9_2'?'评估中':stageLabels[status],status)+'</span>'+body;
+   return runs?.[key]?.m92?'<button class="stage '+status+'" data-run="'+key+'" title="查看训练曲线">'+info+'</button>':
+     '<article class="stage '+status+'">'+info+'</article>';
  }).join('');
  const panels={test_len256:'ChEBI · 3,273',test_rdkit:'ChEBI · 3,300',pcdes_583:'PCDes · 583',pcdes_570:'PCDes · 570'};
  $('m92Metrics').innerHTML=ev.complete&&ev.scores?table('规范异构 SMILES 精确匹配率',
@@ -1033,8 +1267,8 @@ function fmt(key,value,quality){
  return fixed(value,['active_dims','amp_skips','peak_vram_mb'].includes(key)?0:4);
 }
 
-function drawChart(card,group,rows,index){
- const [title,fields]=group, quality=(index===1&&!selected?.verifier)||group[2]==='rate', health=index===2;
+function drawChart(card,group,rows,index,run=selected){
+ const [title,fields]=group, quality=(index===1&&!run?.verifier&&group[2]!=='scalar')||group[2]==='rate', health=index===2&&!run?.m92;
  const series=fields.map(([key,label,c])=>{
    const points=[];
    rows.forEach((r,i)=>{if(Number.isFinite(r[key]))points.push({i,v:r[key]})});
@@ -1043,7 +1277,7 @@ function drawChart(card,group,rows,index){
  card.innerHTML=`<div class="between"><h3>${title}</h3></div><div class="legend"></div><div class="plot"></div>`;
  const plot=card.lastElementChild;
  if(!series.length){
-   plot.innerHTML=empty(selected?.grpo||selected?.m82?'等待训练记录':['等待损失记录','等待验证结果','暂无潜空间或优化指标'][index]);
+   plot.innerHTML=empty(run?.m92?'等待该阶段记录':run?.grpo||run?.m82?'等待训练记录':['等待损失记录','等待验证结果','暂无潜空间或优化指标'][index]);
    return;
  }
  const first=series[0];
@@ -1051,7 +1285,8 @@ function drawChart(card,group,rows,index){
  card.children[1].innerHTML=health?'各指标独立刻度 · 右侧为最新值':series.map(s=>`<span><i class="swatch" style="background:${s.color}"></i>${s.label}</span>`).join('');
  const W=plot.clientWidth,H=plot.clientHeight,left=health?80:46,right=W-(health?78:10),top=14,base=H-28;
  const x=i=>rows.length===1?(left+right)/2:left+(right-left)*i/(rows.length-1);
- const label=i=>selected?.grpo||selected?.rpo?size(rows[i].step??rows[i].global_step):rows[i].epoch!=null?epoch(rows[i]):''+(rows[i].global_step??rows[i].step??i+1);
+ const byStep=run?.grpo||run?.rpo||run?.m92;
+ const label=i=>byStep?size(rows[i].step??rows[i].global_step??rows[i].batch):rows[i].epoch!=null?epoch(rows[i]):''+(rows[i].global_step??rows[i].step??i+1);
  const text=(a,b,t,anchor='end',cls='')=>`<text x="${a}" y="${b}" text-anchor="${anchor}" class="${cls}">${esc(t)}</text>`;
  const line=(a,b,c,d)=>`<path d="M${a},${b} L${c},${d}" stroke="#2a394a" stroke-dasharray="3 4"/>`;
  const range=points=>points.reduce(([lo,hi],p)=>[Math.min(lo,p.v),Math.max(hi,p.v)],[Infinity,-Infinity]);
@@ -1101,7 +1336,7 @@ function drawChart(card,group,rows,index){
    const data=hit.get(i);
    cursor.innerHTML=`<path d="M${x(i)} ${top}V${base}" stroke="#abc0d7" stroke-dasharray="3 3"/>`+
      data.map(p=>`<circle cx="${x(i)}" cy="${p.cy}" r="4" stroke="#101924" fill="${p.color}"/>`).join('');
-   tip.innerHTML=`<strong>${!selected?.grpo&&!selected?.rpo&&rows[i].epoch!=null?'轮次 ':'步数 '}${esc(label(i))}</strong>`+
+   tip.innerHTML=`<strong>${!byStep&&rows[i].epoch!=null?'轮次 ':'步数 '}${esc(label(i))}</strong>`+
      data.map(p=>`<div class="between" style="color:${p.color}">${p.label}<b>${p.val}</b></div>`).join('');
    tip.hidden=false;
    tip.style.left=Math.max(0,x(i)+tip.offsetWidth+12>W?x(i)-tip.offsetWidth-10:x(i)+10)+'px';
@@ -1110,9 +1345,23 @@ function drawChart(card,group,rows,index){
 }
 
 function charts(){
+ const panels=[
+   ['stage9_vae_xl',['VAE-XL · 重建验证 ≤ 384',[['exact_match','Exact',0],['morgan_fts','Morgan',1]],'rate']],
+   ['stage9_align_v5',['Align v5 · 检索验证 ≤ 384',[['t2m_r@1','文→分 R@1',0],['m2t_r@1','分→文 R@1',1]],'rate']]
+ ].filter(([key])=>runs?.[key]?.history?.length);
+ $('representationCharts').replaceChildren(...panels.map(()=>{const el=document.createElement('article');el.className='panel chart';return el}));
+ panels.forEach(([key,group],i)=>drawChart($('representationCharts').children[i],group,runs[key].history,i+10,runs[key]));
+ if($('trainingCharts').closest('details:not([open])'))return;
  const verifierSeries=metric=>selected?.name==='m7_2_verifier'?[[metric,armLabels[selected.phase]||'当前验证器',0]]:
    [['smiles_only_'+metric,'仅 SMILES',1],['neuro_symbolic_'+metric,'RDKit 神经符号',0]];
- const config=selected?.m9key==='stage9_align_v5'?[
+ const config=selected?.m92?selected.name.startsWith('stage9_verifier')?[
+   ['验证器 v3 · 排序损失',[['loss','总损失',0],['list_loss','列表损失',1],['pair_loss','配对损失',2]]]
+ ]:[
+   ['生成与锚定损失',[['loss_ce','交叉熵',0],['loss_anchor','锚定损失',2],['loss','总损失',1]]],
+   ['分子空间一致性',[['bridge_cos','桥接余弦',0]],'scalar'],
+   ['验证集 · 256 条',[['val_exact_256','Exact',0],['val_morgan_256','Morgan',1]],'rate'],
+   ['保留集 · 词元 NLL',[['retention_m7_nll','M7 · 256 条',1],['retention_m9_nll','M9 · 512 条',2]]]
+ ]:selected?.m9key==='stage9_align_v5'?[
    ['对齐损失',[['loss','总损失',0],['loss_base','对比损失',1],['loss_rank','排序损失',2]]],
    ['双向检索 · 验证 ≤ 384',groups[1][1]],
    ['训练状态',[['lr','文本学习率',1],['lr_proj','投影学习率',0],['peak_vram_mb','峰值 MiB',2]]]
@@ -1138,9 +1387,12 @@ function charts(){
  config.forEach((group,i)=>drawChart($('charts').children[i],group,selected?.history||[],i));
 }
 function selectRun(){
- selected=$('run').value===':live'?live:runs[$('run').value];
+ const current=runs[state.progress?.active_run];
+ selected=$('run').value===':live'?(current?.m92?current:live):runs[$('run').value];
  const r=selected, p=r?.progress, row=p||r?.latest, info=[];
- const host=r?.m9key&&!$('m9').hidden?$('m9Charts'):r?.m82?$('m82Charts'):r?.grpo?$('m8Charts'):stageFor(live?.name)==='m7_2'&&live.running?$('m72Charts'):!$('m7').hidden?$('m7Charts'):null;
+ const host=r?.m92||r===live&&state.progress?.pipeline_stages?.length?$('m92Charts'):
+   r?.m9key&&!$('m9').hidden?$('m9Charts'):r?.m82?$('m82Charts'):r?.grpo?$('m8Charts'):
+   stageFor(live?.name)==='m7_2'&&live.running?$('m72Charts'):!$('m7').hidden?$('m7Charts'):null;
  if(host&&!host.firstChild)host.append($('trainingCharts'));
  if(!host&&$('trainingCharts').parentElement.id)$('m5').after($('trainingCharts'));
  if(r?.grpo){
@@ -1151,7 +1403,9 @@ function selectRun(){
    $('runInfo').innerHTML=info.join('');
    charts();molecules(r);return;
  }
- if(r?.m82){
+ if(r?.m92){
+   info.push('横轴为记录顺序 · 标注全局步数');
+ }else if(r?.m82){
    info.push('阶段 <b>'+(r.rpo?'偏好优化':row?.phase==='broad'?'广域预训练':'深度微调')+'</b>');
    if(r.rpo&&r.best_step!=null)info.push('最佳步数 <b>'+size(r.best_step)+'</b>');
    if(Number.isFinite(r.summary.retention_limit)){
@@ -1178,6 +1432,7 @@ function selectRun(){
 }
 function render(snapshot){
  state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs={...state.local.runs,...remote?.grpo};
+ liveOverview();
  m92Comparison();
  prepareM9();
  prepareM82();
@@ -1270,10 +1525,13 @@ function render(snapshot){
  }
  m9Comparison();m82Comparison();m8Comparison();m72Comparison();m7Comparison();telemetry();pipeline();m6Comparison();hybridComparison();m5Comparison();comparison();
  const selector=$('run'), prev=selector.value, names=Object.keys(runs);
- const options=names.map(name=>new Option((remote?.grpo?.[name]||remote?.m82?.[name]===runs[name]||remote?.m9?.[name]===runs[name]?hostLabel():'本地')+' · '+(m9Names[name]||m82Names[name]||m8Names[name]||name),name));
+ $('currentHeading').hidden=$('m92').hidden&&$('m9').hidden;
+ const options=names.map(name=>new Option((runs[name].m92&&!state.local.m92?.[name]||remote?.grpo?.[name]||remote?.m82?.[name]===runs[name]||remote?.m9?.[name]===runs[name]?hostLabel():'本地')+' · '+(m92Names[name]||m9Names[name]||m82Names[name]||m8Names[name]||name),name));
  if(state.colab.enabled||live)options.unshift(new Option(hostLabel()+(state.colab.snapshot_at?' 本地快照':' 实时任务')+(live?.name?' · '+(m9Names[live.m9key]||m82Names[live.m82key]||m8Names[live.name]||live.name):''),':live'));
  selector.replaceChildren(...options);
  if(manualChoice && options.some(o=>o.value===prev))selector.value=prev;
+ else if(runs[state.progress?.active_run]?.m92)selector.value=state.progress.active_run;
+ else if(state.progress?.pipeline_stages?.length&&runs.stage9_2_dualspace_large)selector.value='stage9_2_dualspace_large';
  else if(live?.m9key==='stage9_m9_1'&&runs.stage9_align_v5)selector.value='stage9_align_v5';
  else if(live?.m82key==='stage8_m8_2'&&(runs.stage8_2_rpo||runs.stage8_2_dualspace_aug))selector.value=runs.stage8_2_rpo?'stage8_2_rpo':'stage8_2_dualspace_aug';
  else if(stageFor(live?.name)==='stage8_m8_1'&&runs.stage8_grpo_tiered)selector.value='stage8_grpo_tiered';
@@ -1296,7 +1554,8 @@ async function update(trigger=false){
      const res=await fetch('/api/state',{cache:'no-store'});
      if(!res.ok)throw Error('HTTP '+res.status);
      const data=await res.json();
-     if(!state||data.revision!==state.revision||(!Object.keys(state.disks).length&&Object.keys(data.disks).length))render(data);
+    if(!state||data.revision!==state.revision||(!Object.keys(state.disks).length&&Object.keys(data.disks).length))render(data);
+    else if(data.progress){state=data;liveOverview()}
      $('network').textContent='';
      if(data.revision>0&&(!trigger||data.revision!==old))break;
      await new Promise(resolve=>setTimeout(resolve,1000));
@@ -1307,8 +1566,9 @@ async function update(trigger=false){
    button.disabled=false;refreshing=false;
  }
 }
-$('run').onchange=()=>{manualChoice=true;selectRun()};
-$('m9Pipeline').onclick=$('m82Pipeline').onclick=$('m8Pipeline').onclick=$('m7Pipeline').onclick=e=>{
+$('archive').ontoggle=()=>{if($('archive').open&&state)charts()};
+$('run').onchange=()=>{manualChoice=true;selectRun();if($('trainingCharts').closest('#archive'))$('archive').open=true};
+$('m92Pipeline').onclick=$('m9Pipeline').onclick=$('m82Pipeline').onclick=$('m8Pipeline').onclick=$('m7Pipeline').onclick=e=>{
  const key=e.target.closest('[data-run]')?.dataset.run;
  if(key){$('run').value=key;$('run').onchange();}
 };

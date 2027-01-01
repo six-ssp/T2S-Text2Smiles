@@ -1,7 +1,7 @@
 """Read-only T2S training dashboard. Run with --help for connection options."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -642,7 +642,7 @@ def m9_run(name, report):
         kept = {k: row[k] for k in ("epoch", "phase", "phase_epoch", "planned_epochs", "global_step",
                                      "loss", "recon_loss", "inv_loss", "kl_raw", "active_dims", "mu_std",
                                      "loss_base", "loss_rank", "lr", "lr_text", "lr_proj", "peak_vram_mb",
-                                     "gradient_checkpointing", "batch", "batches", "total_batches") if k in row}
+                                     "gradient_checkpointing", "batch", "batches", "total_batches", "seconds") if k in row}
         for key in M9_PANELS:
             panel = scores(row, key)
             if panel:
@@ -725,24 +725,89 @@ def m9_archive(folder, runs, read, errors):
 M92_TRAIN = ("stage9_2_dualspace_large", "stage9_2_oof_A", "stage9_2_oof_B")
 M92_VER, M92_EVAL = "stage9_verifier_v3", "stage9_m9_2"
 M92_FILES = {key: key + "/metrics.json" for key in M92_TRAIN}
-M92_FILES.update({M92_VER + "_" + arm: M92_VER + "/" + arm + "/metrics.json"
-                  for arm in ("neuro_symbolic_v3", "smiles_only_v3")})
+M92_ARMS = ("neuro_symbolic_v3", "smiles_only_v3")
+M92_FILES.update({M92_VER + "_" + arm: M92_VER + "/" + arm + "/metrics.json" for arm in M92_ARMS})
 M92_FILES[M92_EVAL] = M92_EVAL + "/status.json"
+M92_TRACKS = {"pure": "纯生成", "space": "空间重排", "neuro": "神经符号", "smiles": "仅 SMILES"}
+M92_COUNTS = {"test_len256": 3273, "test_rdkit": 3300, "pcdes_583": 583, "pcdes_570": 570}
+
+
+def m92_point(row):
+    point = {k: number(row[k]) for k in (
+        "epoch", "batch", "steps", "global_step", "seconds", "loss", "loss_ce", "loss_anchor",
+        "bridge_cos", "val_exact_256", "val_morgan_256", "planned_epochs", "list_loss", "pair_loss") if k in row}
+    if row.get("phase"):
+        point["phase"] = row["phase"]
+    for panel in ("retention_m7", "retention_m9"):
+        nll = number(section(row, "retention", panel).get("nll", row.get(panel + "_nll")))
+        if nll is not None:
+            point[panel + "_nll"] = nll
+    return point
 
 
 def m92_summary(key, report):
     """Small progress-only view; never send captions, beam rows or optimizer state."""
     if key == M92_EVAL:
-        return {k: report.get(k) for k in ("phase", "decoder", "weights_sha256", "complete", "scores")}
-    rows = [r for r in report.get("history", []) if isinstance(r, dict)]
-    last = report.get("live") or (rows[-1] if rows else {})
-    result = {k: last.get(k) for k in ("phase", "epoch", "batch", "steps", "loss", "global_step", "bridge_cos")}
-    result.update(complete=report.get("training_complete", False), best_epoch=report.get("best_epoch"))
+        result = {k: report.get(k) for k in ("phase", "decoder", "weights_sha256", "complete", "smoke")}
+        if report.get("complete") is True:
+            result["scores"] = {k: {arm: number(section(report, "scores", k).get(arm))
+                                    for arm in M92_TRACKS} for k in M92_COUNTS}
+        return result
+    rows = [m92_point(r) for r in report.get("history") or [] if isinstance(r, dict)]
+    last = section(report, "live") or section(report, "progress") or (rows[-1] if rows else report)
+    result = m92_point(last)
+    result.update(complete=report.get("training_complete", report.get("complete", False)),
+                  best_epoch=report.get("best_epoch"),
+                  history=rows, elapsed=number(report.get("elapsed")), phase=last.get("phase", report.get("phase")),
+                  per_fold=number(section(report, "config", "oof").get("per_fold")),
+                  planned_epochs=report.get("planned_epochs") or last.get("planned_epochs")
+                  or section(report, "config").get("epochs"))
     for row in reversed(rows):
         if row.get("val_exact_256") is not None:
-            result.update(exact=row["val_exact_256"], val_epoch=row["epoch"], val_phase=row["phase"])
+            result.update(exact=row["val_exact_256"], val_epoch=row.get("epoch"), val_phase=row.get("phase"))
             break
     return result
+
+
+def m92_archive(folder, read, errors):
+    """Validate pull_m9_2.sh's inventory and lock; never load any prediction traces."""
+    if not (folder / "SHA256SUMS").is_file():
+        return {}
+
+    def verified(name):
+        digest = hashlib.sha256()
+        report = read(folder / "runs" / name, digest)
+        if not report or pins.get("runs/" + name) != digest.hexdigest():
+            raise ValueError("unverified report: " + name)
+        return report
+
+    try:
+        lines = (folder / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+        pins = {path: h for h, path in (line.split() for line in lines)}
+        reports = {key: m92_summary(key, verified(name)) for key, name in M92_FILES.items()}
+        final = verified(M92_EVAL + "/metrics.json")
+        weights = verified(M92_EVAL + "/weights.json")
+        status = reports[M92_EVAL]
+        if (final.get("complete") is not True or section(weights, "source").get("smoke") is not False
+                or not all(r.get("complete") for r in reports.values()) or not locked_result(status)
+                or final.get("weights_sha256") != status["weights_sha256"]
+                or pins["runs/" + M92_EVAL + "/weights.json"] != status["weights_sha256"]
+                or any(section(final, panel).get("count") != n for panel, n in M92_COUNTS.items())
+                or any(section(final, panel, "generation", arm).get("exact_match") != status["scores"][panel][arm]
+                       for panel in M92_COUNTS for arm in M92_TRACKS)):
+            raise ValueError("终评与封存清单不一致")
+        status["details"] = {}
+        for arm in M92_TRACKS:
+            row = section(final, "test_len256", "generation", arm)
+            status["details"][arm] = dict(
+                inchi=number(row.get("inchi_exact")), morgan=number(row.get("morgan_fts")),
+                fcd=number(row.get("fcd")), full_fcd=number(section(final, "test_rdkit", "generation", arm).get("fcd")),
+                oracle=number(section(final, "test_len256", "oracle16").get("exact_match")),
+                recall=number(section(final, "retrieval", "pcdes_570").get("t2m_r@1")))
+        return reports
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(f"m9_2: {exc}")
+        return {}
 
 
 def load_artifacts(root):
@@ -828,25 +893,11 @@ def load_artifacts(root):
     runs.update(m81_artifacts(root / "m8_1" / "runs", read, errors))
     runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
     evaluation = m9_archive(root / "m9_1", runs, read, errors)
-    folder = root / "m9_2"
-    m92 = {}
-    if (folder / "SHA256SUMS").is_file():
-        try:
-            pins = {p: h for h, p in (line.split() for line in (folder / "SHA256SUMS").read_text().splitlines())}
-            for key, name in M92_FILES.items():
-                path = folder / "runs" / name
-                digest = hashlib.sha256()
-                report = read(path, digest)
-                if not report or pins.get("runs/"+name) != digest.hexdigest():
-                    raise ValueError("unverified report: " + name)
-                m92[key] = m92_summary(key, report)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            errors.append(f"m9_2: {exc}")
-            m92.clear()
+    m92 = m92_archive(root / "m9_2", read, errors)
     return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation, m92=m92)
 
 
-PROGRESS = re.compile(r"\bepoch=(\d+)\s+batch=(\d+)/(\d+)")
+PROGRESS = re.compile(r"\bepoch=(\d+)(?:/(?P<epochs>\d+))?\s+batch=(?P<batch>\d+)/(?P<steps>\d+)")
 HYBRID_PHASE = re.compile(r"\bphase=(broad|deep|hard)\b")
 FIELD = re.compile(r"([\w@]+)=([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
 PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
@@ -855,9 +906,18 @@ PHASE = re.compile(r"\bPhase\s+([AB])(?:\s*:\s*(\d+)\s+epochs)?", re.I)
 def parse_log(lines, phase=None):
     """Keep phase-local epoch numbering; separate partial batches from history."""
     history, final, extra = [], {}, {}
-    progress = planned = held_out = m9key = None
+    progress = planned = held_out = m9key = m92key = None
     for line in lines.splitlines() if isinstance(lines, str) else lines:
+        if not isinstance(line, str):
+            continue
         line = line.strip()
+        if line.startswith("[") and "m92_" in line:
+            header = re.search(r"\] (m92_\w+) revision=", line)
+            if header and header[1] in M92_JOBS:
+                m92key = M92_JOBS[header[1]]
+                history, final, extra = [], {}, {}
+                phase = planned = progress = None
+                continue
         if line.startswith("{"):
             try:
                 row = decode(line)
@@ -865,6 +925,17 @@ def parse_log(lines, phase=None):
                 continue  # e.g. grep saw a partially written line
             if not isinstance(row, dict):
                 continue
+            # m92_suite multiplexes both folds, both verifier arms and evaluation.
+            # A beam record has no run name, and its "batch" is a chunk size.
+            key = m92_key(row)
+            if key and key != m92key:
+                m92key = key
+                history, final, extra = [], {}, {}
+                phase = planned = progress = None
+            if key == M92_EVAL and row.get("decoder"):
+                extra = dict(decoder=row["decoder"], count=number(row.get("count")))
+            if key in M92_TRAIN and "steps_per_epoch" in row:
+                extra.clear()
             # The m9_1 tmux session runs both trainers sequentially.
             if row.get("run") in (*M9_FILES, "stage9_m9_1") and row["run"] != m9key:
                 m9key = row["run"]
@@ -888,8 +959,8 @@ def parse_log(lines, phase=None):
                 phase, planned, progress = row["phase"], None, None
             planned = row.get("planned_epochs", planned)
             total = row.get("steps", row.get("total_batches", row.get("batches")))
-            m82_epoch = row.get("run") in M82_TRAIN and ("samples" in row or "val_exact_256" in row)
-            if "batch" in row and number(total) and not m82_epoch:
+            epoch_row = row.get("run") in (*M82_TRAIN, *M92_TRAIN) and ("samples" in row or "val_exact_256" in row)
+            if "batch" in row and number(total) and not epoch_row:
                 progress = dict(row, phase=phase, total_batches=total)
                 continue
             if "paired_unique" in row or "unlabeled_unique" in row:
@@ -901,8 +972,11 @@ def parse_log(lines, phase=None):
             if "paired_count" in manifest:
                 extra.update(m7_corpus(manifest))
                 continue
-            if row.get("beam") and row.get("decoded"):
+            if row.get("beam") and row.get("decoded") is not None:
                 extra.update({k: number(row.get(k)) for k in ("beam", "decoded", "count")})
+                extra["beam_seconds"] = number(row.get("seconds"))
+                if m92key:
+                    progress = None
                 continue
             if row.get("split") and str(row.get("decoder", "")).startswith(("sft_", "rpo_")):
                 extra.update(split=row["split"], decoder=row["decoder"])
@@ -963,13 +1037,15 @@ def parse_log(lines, phase=None):
             # The shared alignment loop prints phase-local text after a richer
             # JSON event containing the global epoch and optimizer step.
             if (m9key == M9_ALIGN and progress and progress.get("run") == m9key
-                    and progress.get("batch") == int(batch[2])):
+                    and progress.get("batch") == int(batch["batch"])):
                 continue
             label = HYBRID_PHASE.search(line)
             if label and label[1] != phase:
                 phase, planned = label[1], None
             progress = {k: number(v) for k, v in FIELD.findall(line)}
-            progress.update(epoch=int(batch[1]), batch=int(batch[2]), total_batches=int(batch[3]),
+            if batch["epochs"]:
+                planned = int(batch["epochs"])
+            progress.update(epoch=int(batch[1]), batch=int(batch["batch"]), total_batches=int(batch["steps"]),
                             phase=phase)
     if m9key == M9_CORPUS:
         return dict(m9_run(m9key, final), phase=final.get("phase"), planned_epochs=None, progress=None)
@@ -978,6 +1054,8 @@ def parse_log(lines, phase=None):
     run = dict(**summarize(final, history), phase=phase, planned_epochs=planned, progress=progress)
     if m9key:
         run["m9key"] = m9key
+    if m92key:
+        run["m92key"] = m92key
     if held_out:
         run["held_out"] = held_out
     run["summary"].update(extra)
@@ -1242,9 +1320,14 @@ def merge_snapshot(base, snap):
                        if k in (*M82_TRAIN, M82) and isinstance(v, dict)}
     if isinstance(snap.get("m9"), dict):
         data["m9"] = {k: v for k, v in snap["m9"].items() if k in M9_FILES and isinstance(v, dict)}
+    if "free_bytes" in snap:
         data["free_bytes"] = number(snap.get("free_bytes"))
-    if isinstance(snap.get("m92"), dict):
-        data["m92"] = {k: v for k, v in snap["m92"].items() if k in M92_FILES and isinstance(v, dict)}
+    if "free_gib" in snap and "free_bytes" not in snap:
+        data["free_bytes"] = None
+        data["free_gib"] = number(snap["free_gib"])
+    m92 = m92_reports(snap)
+    if m92 or "m92" in snap:
+        data["m92"] = m92
     if isinstance(snap.get("gpu"), dict):
         data["gpu"] = {**(data.get("gpu") or {}), **snap["gpu"]}
     for key in ("tmux", "tail", "logs", "checkpoints"):
@@ -1316,6 +1399,12 @@ def merge_snapshot(base, snap):
         None if "history" in report else old.get("progress"))
     run.update(name=name, progress=report.get("progress", progress),
                running=report.get("running", name in sessions))
+    if report.get("m92key") or tail.get("m92key"):
+        run["m92key"] = report.get("m92key") or tail["m92key"]
+        for field in ("decoder", "beam", "decoded", "count", "beam_seconds"):
+            for source in (section(report, "summary"), tail["summary"]):
+                if field in source:
+                    run["summary"][field] = source[field]
     if name in GRPO_RUNS:
         run.update(grpo_run(dict(report, history=history)))
     key = report.get("m82key", name)
@@ -1353,6 +1442,362 @@ def apply_snapshot(root, colab):
     colab.update(last_ok_data=data, snapshot_at=stamp.isoformat())
 
 
+# Offline research ledger (docs/M6_RESEARCH.md, ChEBI-20 table; docs/RESULTS.md).
+# Exact is a fraction throughout. The gap is in percentage points, not relative %.
+PAPERS = (
+    ("TGM-DLM (AAAI'24)", .242, "AAAI 2024 · 表 1", "冻结 SciBERT，扩散与修复"),
+    ("BiMol-Diff (ACL'26)", .262, "ACL 2026 · 表 2", "冻结 SciBERT，序列化图"),
+    ("MolT5-Large", .311, "EMNLP 2022 · 表 2", "SMILES，原论文 Large"),
+    ("Text+Chem T5-Base", .322, "ICML 2023 · 表 4", "增强版，多任务训练"),
+    ("Atomas-Base", .343, "ICLR 2025 · 表 17–18", "MolT5，全局和局部对齐"),
+    ("MolBridge-Gen", .358, "EMNLP 2025 · 表 5", "Base，短语与子结构配对"),
+    ("BioT5", .413, "EMNLP 2023 · 表 6–7", "SELFIES，生物医学预训练"),
+    ("BioT5+", .522, "Findings ACL 2024 · 表 5", "SELFIES 与 IUPAC，多任务主模型"),
+    ("LDMol (报道值)", .530, "ICML 2025 · 表 1", "任务监督的 MolT5 文本编码器"),
+)
+
+
+def m92_reports(data):
+    """Accept both the monitor's compact map and flat legacy stage reports."""
+    reports = {}
+    for key in M92_FILES:
+        compact = section(data, "m92", key)
+        raw = section(data, key) or section(data, "m9", key)
+        if raw or any(k in compact for k in ("live", "training_complete", "progress")):
+            reports[key] = m92_summary(key, raw or compact)
+        elif compact:
+            reports[key] = compact
+    return reports
+
+
+def locked_result(status):
+    """Descriptive maximum of the four pre-locked rules, never a new selection rule."""
+    if (status.get("complete") is not True or status.get("phase") != "complete" or status.get("smoke")
+            or not re.fullmatch("[0-9a-f]{64}", str(status.get("weights_sha256")))):
+        return None
+    panels = {k: section(status, "scores", k) for k in M92_COUNTS}
+    for row in panels.values():
+        for arm in M92_TRACKS:
+            value = number(row.get(arm))
+            if value is None or not 0 <= value <= 1:
+                return None
+    arm = max(M92_TRACKS, key=lambda k: number(panels["test_len256"][k]))
+    return dict(name="M9-2 单模型 + " + M92_TRACKS[arm], track=arm,
+                exact=number(panels["test_len256"][arm]), full=number(panels["test_rdkit"][arm]),
+                pcdes=number(panels["pcdes_570"][arm]), **section(status, "details", arm))
+
+
+def build_overview(local, data):
+    # Verified counts on test_len256 (n=3273), except full/full_fcd (n=3300)
+    # and PCDes (n=570). Missing panels must not become zeros or other beam widths.
+    m82 = dict(name="M8-2 单模型 + RDKit", exact=1146/3273, full=1146/3300, inchi=1160/3273,
+               morgan=.73559, fcd=.29097, full_fcd=.29092, oracle=1949/3273, pcdes=32/570, recall=.3737)
+    status = section(local, "m92", M92_EVAL) or section(m92_reports(data), M92_EVAL)
+    m92 = locked_result(status)
+    best = m92 if m92 and m92["exact"] > m82["exact"] else m82
+    papers = [dict(name=name, exact=value, source=source, protocol=protocol,
+                   delta_pp=round(100*(best["exact"]-value), 2))
+              for name, value, source, protocol in PAPERS]
+    # M9-1 test results are representation metrics, not generation Exact.
+    align = dict(chebi=.7895, delta_chebi=8.13, pcdes=.4596, delta_pcdes=8.59, vae=.9746)
+    milestones = [
+        dict(name="M3A · MLP", exact=45/3273, morgan=.3069, fcd=2.8177),
+        dict(name="M3B · Flow ×1", exact=113/3273, morgan=.3236, fcd=3.8455),
+        dict(name="M4-B · B8", exact=504/3273, morgan=.5953, fcd=.5737),
+        dict(name="M5-2 · B8", exact=811/3273, morgan=.6592, fcd=.4860),
+        dict(name="M6-2 · RDKit", exact=911/3273, inchi=919/3273, morgan=.6787, fcd=.4086,
+             pcdes=21/570, recall=153/570),
+        dict(name="M7-2 · 单模型", exact=1126/3273, inchi=1135/3273, morgan=.7278, fcd=.3291,
+             oracle=1886/3273, pcdes=31/570, recall=.3737),
+        dict(name="M8-1 · 空间", exact=1095/3273, inchi=1103/3273, morgan=.7232, fcd=.3562,
+             oracle=1856/3273, pcdes=30/570, recall=.3737),
+        m82, dict(name="M9-1 · 对齐", recall=align["pcdes"]), m92 or dict(name="M9-2 · 待终评"),
+    ]
+    return dict(best=best, m92=m92, milestones=milestones, alignment=align, baselines=papers,
+                next_baseline=next((p for p in papers if p["delta_pp"] < 0), None))
+
+
+M92_JOBS = dict(zip(("m92_sft", "m92_oof_A", "m92_oof_B"), M92_TRAIN))
+M92_JOBS.update({"m92_" + a: M92_VER + "_" + a for a in M92_ARMS})
+M92_JOBS.update(m92_val=M92_EVAL, m92_locked=M92_EVAL)
+M92_PLAN = (
+    ("broad", "Broad 预训练 (4 轮 × 107.5 万对)"),
+    ("deep", "Deep 精调 (42 轮 × ~26k ChEBI + 15% 回放)"),
+    ("oof", "2-Fold 折外 OOF 训练与 Beam-16 挖掘"),
+    ("verifier", "M9 Verifier v3 训练"),
+    ("eval", "val_512 锁优与 ChEBI 3,300 / PCDes 终评"),
+)
+
+
+def m92_key(row):
+    name = row.get("run")
+    if name == M92_VER:
+        if row.get("fold") in ("A", "B"):
+            return "stage9_2_oof_" + row["fold"]
+        if row.get("arm") in M92_ARMS:
+            return name + "_" + row["arm"]
+    return name if isinstance(name, str) and name in M92_FILES else None
+
+
+def remote_health(colab, at):
+    data = section(colab, "last_ok_data")
+    stamp = colab.get("snapshot_at") or colab.get("last_ok_at")
+    try:
+        age = max(0., (at - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds())
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        age = None
+    gpu = section(data, "gpu")
+    free = number(data.get("free_bytes"))
+    free = max(0, free)/2**30 if free is not None else number(data.get("free_gib"))
+    alerts = []
+    if not colab.get("online"):
+        alerts.append("SSH 离线" if colab.get("enabled", True) else "本地模式 · SSH 已停用")
+    if age is not None and age > 180:
+        alerts.append("快照已超过 180 秒")
+    if free is not None and free < 14:
+        alerts.append("远端磁盘剩余不足 14 GiB")
+    return dict(online=bool(colab.get("online")), error=colab.get("error"), snapshot_age_sec=age,
+                gpu=dict(name=gpu.get("name"), **{k: number(gpu.get(k)) for k in (
+                    "util_pct", "memory_used_mib", "memory_total_mib", "temperature_c", "power_w")}),
+                free_gib=free, alerts=alerts, alert=bool(alerts))
+
+
+def positive(value):
+    value = number(value)
+    return value if value is not None and 1e-12 <= value <= 1e12 else None
+
+
+def batch_progress(row, epochs):
+    """A step in a beam log is a decoded prompt, not the reported chunk size."""
+    steps = positive(row.get("steps") or row.get("total_batches") or row.get("batches"))
+    epoch = positive(row.get("epoch"))
+    batch = number(row.get("batch"))
+    if batch is not None:
+        batch = min(max(0., batch), steps or 1e12)
+    frac = batch/steps if steps and batch is not None else None
+    epochs = positive(epochs)
+    phase = min(1., (epoch-1+frac)/epochs) if epoch and epoch >= 1 and epochs and frac is not None else None
+    seconds = positive(row.get("seconds"))
+    rate = positive(seconds/batch) if seconds and positive(batch) else None
+    per_epoch = rate*steps if steps and rate else None
+    eta = (steps-batch)*rate if per_epoch and batch is not None else None
+    left = eta + max(0, epochs-epoch)*per_epoch if eta is not None and epoch and epochs else None
+    return dict(epoch=epoch, planned_epochs=epochs, batch=batch, steps=steps, seconds=seconds,
+                batch_pct=100*frac if frac is not None else None,
+                phase_pct=100*phase if phase is not None else None,
+                sec_per_batch=rate, sec_per_epoch=per_epoch, epoch_eta_sec=eta, phase_eta_sec=left,
+                **{k: number(row.get(k)) for k in ("global_step", "loss", "loss_ce", "loss_anchor", "bridge_cos")})
+
+
+def eval_fraction(phase, decoder, batch_pct):
+    # eval_m9_2.search: seven validation decoders, then five per sealed
+    # corpus. Weight by prompt × beam width. 570 is a subset, not a new pass.
+    widths = dict(greedy=1, raw10=10, raw16=16, aug10=10, aug16=16)
+    val = dict(widths, dropped_greedy=1, dropped_raw16=16)
+    plan = [("val", 512, val), ("chebi", 3300, widths), ("probes", 8, widths), ("pcdes", 583, widths)]
+    total = sum(n*sum(bank.values()) for _, n, bank in plan)
+    done = 0
+    for split, n, bank in plan:
+        if split == ("chebi" if phase == "sealed" else phase):
+            if decoder in bank:
+                for name, width in bank.items():
+                    if name == decoder:
+                        done += n*width*(batch_pct or 0)/100
+                        break
+                    done += n*width
+            # Scoring, checks and the final seal still follow decoding.
+            return min(.999, done/total)
+        done += n*sum(bank.values())
+    return 0.
+
+
+def pipeline_progress(p, stage, reports, active, complete, fresh):
+    """Estimate the five serial jobs. Keep fixed work weights so rate noise
+    cannot move the progress bar backwards. ETAs, in contrast, use live rates.
+    Historical priors are proxies, not M9 measurements: A800 log mtime deltas
+    (live_a800.json): m82 diagnostic→OOF 4885 s less 763.5 s teacher training,
+    m7_2 OOF→verifier 683 s, m82 RPO→final 3957 s. Scale by prompt/list counts.
+    """
+    # M9_2_RUN.md: 26,155 + 4,616, batch 128; two half-data Deep teachers.
+    # 0.24 s/update is the initial Broad snapshot (1,008.43 s / 4,200).
+    broad, deep, fold = 8399*4, 241*42, 121*20
+    prompts = positive(section(reports, M92_TRAIN[0]).get("per_fold")) or 4096
+    mine = (4885-763.5)*prompts/26174
+    arm = 683/2 * (16384/12288)
+    evaluation = 3957
+    weights = [broad*.24, deep*.24, 2*(fold*.24+mine), 2*arm, evaluation]
+    rate = p["sec_per_batch"]
+    decoding = p["unit"] == "prompt"
+    train_rate = rate if stage <= 2 and not decoding else None
+    if not train_rate:
+        sft = section(reports, M92_TRAIN[0])
+        if positive(sft.get("batch")) and positive(sft.get("seconds")):
+            train_rate = positive(number(sft["seconds"])/number(sft["batch"]))
+    train_rate = train_rate or .24
+    fraction = (p["phase_pct"] or 0)/100
+    eta = p["phase_eta_sec"]
+    durations = [broad*train_rate, deep*train_rate, 2*(fold*train_rate+mine), 2*arm, evaluation]
+    if stage < 2:
+        if p["sec_per_epoch"] and p["planned_epochs"]:
+            durations[stage] = p["sec_per_epoch"]*p["planned_epochs"]
+    elif stage == 2:
+        second = p["active_run"] == M92_TRAIN[2]
+        training = fold*train_rate
+        done_work = fold*.24 + mine*fraction if decoding else fold*.24*fraction
+        fraction = (int(second) + done_work/(fold*.24+mine))/2
+        if decoding:
+            mine = p["sec_per_epoch"] or mine
+        durations[2] = 2*(training+mine)
+        if eta is None and decoding:
+            eta = mine*(1-(p["batch_pct"] or 0)/100)
+        if eta is not None:
+            eta += (0 if decoding else mine) + (0 if second else training+mine)
+    elif stage == 3:
+        second = p["active_run"].endswith(M92_ARMS[1])
+        arm = (p["sec_per_epoch"] or arm/3)*3
+        durations[3] = 2*arm
+        if eta is None:
+            eta = arm*(1-fraction)
+        eta += 0 if second else arm
+        fraction = (int(second)+fraction)/2
+    elif stage == 4:
+        fraction = eval_fraction(p["phase"], p.get("decoder"), p["batch_pct"])
+        eta = max(eta or 0, evaluation*(1-fraction))
+    stages = []
+    for i, (key, label) in enumerate(M92_PLAN):
+        done = complete or i < stage
+        status = "done" if done else "running" if i == stage and active else "pending"
+        pct = 100 if done else fraction*100 if i == stage else 0
+        remaining = 0 if done else (eta if i == stage else durations[i]) if active and fresh else None
+        stages.append(dict(key=key, label=label, status=status, progress_pct=pct,
+                           estimated_duration_sec=durations[i], remaining_sec=remaining))
+    times = [s["remaining_sec"] for s in stages]
+    if decoding:
+        p.update(phase_pct=stages[stage]["progress_pct"], phase_eta_sec=stages[stage]["remaining_sec"])
+    p.update(stage=M92_PLAN[stage][0], pipeline_stages=stages,
+             pipeline_pct=sum(s["progress_pct"]*w for s, w in zip(stages, weights))/sum(weights),
+             pipeline_eta_sec=sum(times) if None not in times else None)
+
+
+def active_context(data, reports):
+    """Resolve a single job, reconciling append-only stdout with the atomic report."""
+    run = section(data, "run")
+    sessions = data.get("tmux") or []
+    name = Path(str(data.get("active_log") or "")).stem or run.get("name") or ""
+    if not name:
+        name = next((s for s in sessions if s in M92_JOBS), next(iter(sessions), ""))
+    running = bool(run.get("running") or name in sessions)
+    # Legacy monitor snapshots can have no m92 map at all. Conversely, after
+    # resume the atomic report can precede the first JSON batch in the log.
+    tail = parse_log(data.get("tail") or [], run.get("phase"))
+    progress = section(run, "progress") or section(tail, "progress")
+    latest = section(tail, "latest") or section(run, "latest")
+    summary = {**section(run, "summary"), **tail["summary"]}
+    key = (M92_JOBS.get(name) or tail.get("m92key") or run.get("m92key") or
+           m92_key(progress) or m92_key(latest) or (name if name in M92_FILES else None))
+    if name == "m92_suite" and run.get("m92key") and run["m92key"] != key:
+        # Do not carry A's final beam offset into B before its first update.
+        summary = tail["summary"]
+        progress = section(tail, "progress")
+        latest = section(tail, "latest")
+    if not key and (not name or name.startswith("m92_")):
+        key = next((k for k in reversed(M92_FILES) if reports.get(k)), None)
+        if not key and name in ("m92_suite", "m92_enum", "m92_sft"):
+            key = M92_TRAIN[0]
+    saved = section(reports, key)
+    row = progress or latest
+    if key:
+        running |= "m92_suite" in sessions
+        if m92_key(row) not in (None, key) or (key == M92_EVAL and not row.get("decoder")):
+            row = {}
+        if (not row or saved.get("complete") or (number(saved.get("global_step")) or 0) >
+                (number(row.get("global_step")) or 0)):
+            row = saved
+    else:
+        for group in ("m9", "m82"):
+            candidates = section(data, group)
+            match = run.get(group+"key") or name
+            if match not in candidates and (not name or name.startswith(group+"_")):
+                match = next((k for k, r in candidates.items() if section(r, "progress")), match)
+            if not progress and section(candidates, match, "progress"):
+                run = section(candidates, match)
+                row = run["progress"]
+                name = match
+        if not row and run.get("batch") is not None:
+            row = run
+    return name, running, key, row, summary, run, tail
+
+
+def build_progress(colab, local=None, at=None):
+    at = at or datetime.now(timezone.utc)
+    health = remote_health(colab, at)
+    age = health["snapshot_age_sec"]
+    fresh = health["online"] and (age is None or age <= 180)
+    data = section(colab, "last_ok_data")
+    reports = {**m92_reports(data), **section(local, "m92")}
+    name, running, key, row, summary, run, tail = active_context(data, reports)
+    saved = section(reports, key)
+    phase = row.get("phase") or saved.get("phase") or tail.get("phase") or run.get("phase")
+    decoder = row.get("decoder") or summary.get("decoder")
+    plan = row.get("planned_epochs") or tail.get("planned_epochs") or run.get("planned_epochs")
+    stage = None
+    complete = False
+    detail = phase or name
+    if key == M92_TRAIN[0]:
+        stage = int(phase == "deep" or bool(saved.get("complete")))
+        phase = phase or ("deep" if stage else "broad")
+        plan = [4, 42][stage]
+        detail = "数据准备" if phase == "prepare" else ("Deep 精调" if stage else "Broad 预训练")
+    elif key in M92_TRAIN[1:]:
+        stage, plan, phase = 2, 20, "oof"
+        detail = "OOF " + key[-1] + " 折"
+    elif key == M92_EVAL:
+        stage = 4
+        complete = saved.get("complete") is True
+        phase = "complete" if complete else phase or "val"
+        split = {"val": "val_512 锁优", "sealed": "权重已封存", "chebi": "ChEBI 终评",
+                 "pcdes": "PCDes 终评", "probes": "手写探针", "complete": "终评完成"}
+        detail = split.get(phase, phase) + (" · " + str(decoder) if decoder and not complete else "")
+    elif key and key.startswith(M92_VER):
+        stage, plan, phase = 3, 3, "verifier"
+        detail = "Verifier v3 · " + ("仅 SMILES" if key.endswith("smiles_only_v3") else "神经符号")
+        # v3 publishes cumulative elapsed time rather than epoch seconds.
+        if not row.get("seconds") and positive(saved.get("elapsed")) and positive(saved.get("global_step")):
+            avg = number(saved["elapsed"])/number(saved["global_step"])
+            row = dict(row, seconds=avg*(positive(row.get("batch")) or 0))
+    mining = stage == 2 and (summary.get("decoded") is not None or saved.get("complete")
+                             or saved.get("decoded") is not None)
+    if stage == 2:
+        detail += " · Beam-16 挖掘" if mining else " · 教师训练"
+    decoding = mining or stage == 4
+    if decoding:
+        # Do not carry a finished training batch into the next decoder.
+        row = dict(batch=summary.get("decoded", saved.get("decoded", 0)),
+                   steps=summary.get("count", saved.get("count")),
+                   seconds=summary.get("beam_seconds", saved.get("seconds") if stage == 4 else None),
+                   epoch=1)
+        plan = 1
+    elif row.get("step") is not None and run.get("total_steps") and not row.get("batch"):
+        row = dict(row, epoch=1, batch=row["step"], steps=run["total_steps"],
+                   seconds=(positive(row.get("seconds_per_step")) or 0)*(positive(row["step"]) or 0))
+        plan = 1
+    p = batch_progress(row, plan)
+    running = running and not complete
+    p.update(active_run=key or name or None, job=name, phase=phase, detail=detail, running=running,
+             complete=complete, fresh=fresh, remote_health=health, decoder=decoder,
+             unit="prompt" if decoding else "batch", pipeline_stages=[], stage=phase,
+             pipeline_pct=p["phase_pct"], pipeline_eta_sec=p["phase_eta_sec"], estimated_finish_local=None)
+    if not fresh or not running:
+        p.update(epoch_eta_sec=None, phase_eta_sec=None, pipeline_eta_sec=None)
+    if stage is not None:
+        pipeline_progress(p, stage, reports, running, complete, fresh)
+    eta = p["pipeline_eta_sec"]
+    if running and fresh and eta is not None and eta < 365*86400:
+        finish = at + timedelta(seconds=max(0., eta-(age or 0)))
+        p["estimated_finish_local"] = finish.astimezone(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+    return p
+
+
 class Telemetry:
     """Single writer, immutable published snapshots. No I/O under the state lock."""
 
@@ -1372,7 +1817,13 @@ class Telemetry:
 
     def snapshot(self):
         with self.lock:
-            return self.state
+            state = self.state
+        # Age changes even if an SSH poll hangs. Derive a view without
+        # mutating the published snapshot or doing I/O under the state lock.
+        colab = state["colab"]
+        progress = build_progress(colab, state["local"])
+        return dict(state, progress=progress, remote_health=progress["remote_health"],
+                    overview=build_overview(state["local"], section(colab, "last_ok_data")))
 
     def publish(self, **changes):
         with self.lock:
