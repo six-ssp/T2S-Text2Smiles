@@ -12,7 +12,7 @@ case ${1:-} in
   sync)
     remote "df -h / /root/autodl-tmp; mkdir -p $repo"
     git ls-files -co --exclude-standard -z -- '*.md' '*.toml' requirements.txt dashboard/index.html \
-      'configs/*.yaml' 'scripts/*.sh' 'scripts/*.py' 'tests/*.py' 'src/*.py' |
+      'configs/*.yaml' 'pipelines/*.py' 'scripts/*.sh' 'scripts/*.py' 'tests/*.py' 'src/*.py' |
       rsync -azic --from0 --files-from=- --max-size=1m -e "${ssh_cmd[*]}" ./ "a800:$repo/"
     ;;
   run)

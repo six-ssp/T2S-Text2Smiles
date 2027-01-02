@@ -428,7 +428,7 @@ The sealed bank SHA-256 is `abf3f96b9a751eb699745c9f7b94caf62b3167688542c28f1836
 
 ### Validation protocol
 
-The [grid](../scripts/m7_fusion.py) maximizes exact rate + strict Morgan, then hits, then favors smaller coefficients. For each width, the single model uses .25 LM + v4 cosine + b consensus + d verifier, with b ∈ {0, .10, .25} and d ∈ {0, .05, .10, .15, .25, .35}. The two arms share d = 0. The best positive-d rule per arm competes against the control. We also lock the SMILES arm at the RDKit coefficients for a matched comparison. The selected width applies to every single-model test arm.
+The [grid](../../scripts/m7_fusion.py) maximizes exact rate + strict Morgan, then hits, then favors smaller coefficients. For each width, the single model uses .25 LM + v4 cosine + b consensus + d verifier, with b ∈ {0, .10, .25} and d ∈ {0, .05, .10, .15, .25, .35}. The two arms share d = 0. The best positive-d rule per arm competes against the control. We also lock the SMILES arm at the RDKit coefficients for a matched comparison. The selected width applies to every single-model test arm.
 
 For the ensemble, pool the two Beam-10 lists by canonical isomeric SMILES. Each graph receives the maximum length-normalized LM score (α = .6), a binary cross-generator agreement flag, and both frozen aligner cosines. Morgan consensus counts the other 19 draws, including duplicates. Scores are w × LM + .65 × v4 cosine + .35 × v2 cosine + a × agreement + .10 × consensus + d × verifier. The grid has w ∈ {.125, .25}, a ∈ {0, .10, .25}, d ∈ {0, .05, .15}: 30 distinct settings across arms. Within-list verifier scores use population standard deviation floored at .25 and clip to ±3. Joint overflow or descriptor failure sets the verifier contribution to zero for the entire prompt. Only jointly re-encodable graphs compete; the fallback is first valid LM, then blank.
 
@@ -510,7 +510,7 @@ Oracle exact was **1,886/3,273 (57.62%)** for single B16 and **1,932/3,273 (59.0
 
 #### Paired inference
 
-The [outcome code](../scripts/m6_metrics.py) resamples normalized caption clusters 10,000 times (seed 42), keeping all member rows. Intervals are paired percentile intervals. McNemar p-values use the two-sided exact binomial test on discordant rows. These are nominal comparisons, not adjusted for multiple testing or training-seed variation. Rows without a “Dual” label use the single bank. “Control” is the validation-optimized three-signal grid, here b = 0; “matched” holds coefficients identical. “No V” removes just the verifier logit.
+The [outcome code](../../scripts/m6_metrics.py) resamples normalized caption clusters 10,000 times (seed 42), keeping all member rows. Intervals are paired percentile intervals. McNemar p-values use the two-sided exact binomial test on discordant rows. These are nominal comparisons, not adjusted for multiple testing or training-seed variation. Rows without a “Dual” label use the single bank. “Control” is the validation-optimized three-signal grid, here b = 0; “matched” holds coefficients identical. “No V” removes just the verifier logit.
 
 At equal fusion weights, single RDKit won 96 and lost 70 against SMILES. Its bootstrap interval narrowly excludes zero but the exact test gives p = .052. Against the independently optimized SMILES arm the exact test gives p = .107. These do not establish a consistent descriptor advantage. By contrast, RDKit versus the single control gained 33 hits (p = .009).
 
@@ -655,7 +655,7 @@ Oracle hits and similarities are independent maxima, not one deployable selectio
 
 ### Reproduction and verified artifacts
 
-[Reproduce M7](../README.md#reproduce-m7) · [Training](../scripts/train_hybrid_v4_clean.py) · [Deep OOF mining](../scripts/m7_deep_oof.py) · [Evaluation](../scripts/eval_m7_2.py). Implementation `57374bc`. Windows and A800: **226 tests passed on each**. The final scoring loop took 16.45 minutes excluding startup. Inference exports and reports only, under `E:\t2s_artifacts\m7_2`. Both fold checkpoints were removed after banking and verified clean-model backup. Rolling training checkpoints were removed only after final cross-verification. The SHA-256 of `weights.json` is also the contents of `weights.lock.sha256` on A800.
+[Reproduce M7](https://github.com/six-ssp/T2S-Text2Smiles/blob/d0938caaac6e0c3adf3d0a0068dc664e3187e33e/README.md#reproduce-m7) · [Training](../../scripts/train_hybrid_v4_clean.py) · [Deep OOF mining](../../scripts/m7_deep_oof.py) · [Evaluation](../../scripts/eval_m7_2.py). Implementation `57374bc`. Windows and A800: **226 tests passed on each**. The final scoring loop took 16.45 minutes excluding startup. Inference exports and reports only, under `E:\t2s_artifacts\m7_2`. Both fold checkpoints were removed after banking and verified clean-model backup. Rolling training checkpoints were removed only after final cross-verification. The SHA-256 of `weights.json` is also the contents of `weights.lock.sha256` on A800.
 
 ```text
 b6ded8aed60bb78dbfac68567b5a9850265f072461be1b4a5cfb14e3d799e2fa  hybrid_v4_clean_best.pt
@@ -716,14 +716,14 @@ consensus. Oracle columns maximize each outcome independently.
 
 ### Matched verifier experiment
 
-The [A800 implementation](../scripts/train_verifier.py) differs from
+The [A800 implementation](../../scripts/train_verifier.py) differs from
 the T4 proposal in four predeclared ways: train SciBERT layers 4–11,
 use 12,288 groups, train three epochs at 16 groups/update, and include
 d = .15. Both arms started from the same original uncased SciBERT
 snapshot, without the pooler. Original embeddings and layers 0–3 were
 frozen. The prompt used up to 222 content WordPieces. Canonical
 isomeric SMILES used case-sensitive character IDs. Only the symbolic arm
-also received [typed RDKit fields](../src/t2s/utils/symbolic.py).
+also received [typed RDKit fields](../../src/t2s/utils/symbolic.py).
 Rank, beam scores, source and injection flags were not verifier inputs.
 
 | Group source | Requested | Retained or filled | Wrong beams | Chain | Stereo | Position | Element | Real alternatives |
@@ -743,7 +743,7 @@ injected positive. Nothing was injected into evaluation banks. The
 Broad-3 checkpoint generated the training beams **before any hybrid
 updates on D**. The earlier v2 alignment did not exclude D.
 
-The [builder](../scripts/m6_verifier_data.py) recovered the original split
+The [builder](../../scripts/m6_verifier_data.py) recovered the original split
 bytes (`6d2bcf74…`) and verified the entire bank (`6db535c6…`).
 It replayed identities and indices, carrying forward the T4 PubChem latent
 digest as provenance without re-exporting or using those tensors.
@@ -784,7 +784,7 @@ to 147 and B16 with the legacy weights changed from 153 to 152.
 Oracle counts reproduced. Every comparison below uses only the new
 banks; we did not choose between reruns.
 
-[Selection](../scripts/m6_fusion.py) maximized exact rate + strict Morgan
+[Selection](../../scripts/m6_fusion.py) maximized exact rate + strict Morgan
 on the first 512 eligible validation rows. Ties favor more hits, then
 smaller d, then smaller b. The score was
 `.25 LM + 1 cosine + b consensus + d verifier`. Consensus counts
@@ -837,7 +837,7 @@ Its 153 hits did not beat 154, so the time check did not affect selection.
 No verifier epoch, alternative weight or search width was selected on
 external results.
 
-The [evaluation](../scripts/eval_m6_2.py) wrote `weights.json` and
+The [evaluation](../../scripts/eval_m6_2.py) wrote `weights.json` and
 `weights.lock.sha256` at 2026-12-30 10:14:39 UTC, before generating any test, probe or PCDes
 predictions. SHA-256:
 `034bdc6c608b2efbc72e95bab45b94716cda4047d15375500a1ee2a5ba6bdc6b`.
@@ -1130,7 +1130,7 @@ resume, label permutation, prompt abstention, stale-lock rejection and
 one-use final evaluation. The initial worker queue exhausted file
 descriptors while passing unused tensors. We removed those tensors from
 worker jobs and raised the file limit. The 40-worker rebuild finished
-in 98.5 s. The [five-file backup](../README.md#reproduce-m6)
+in 98.5 s. The [five-file backup](https://github.com/six-ssp/T2S-Text2Smiles/blob/d0938caaac6e0c3adf3d0a0068dc664e3187e33e/README.md#reproduce-m6)
 contains only inference exports and reports, not training state or
 datasets. On the intact A800 workspace, resume training from
 `latest.pt` if interrupted. A completed final evaluation refuses to
@@ -1476,7 +1476,7 @@ report, and the report hash matches the Colab evaluation log.
 
 ### Training and selection
 
-The [training overlay](../configs/m5_hybrid.yaml) uses the M1 Phase A
+The [training overlay](../../configs/m5_hybrid.yaml) uses the M1 Phase A
 decoder, the v2 SciBERT initialization and a frozen MLP v2. All 12 layers
 of the decoder's SciBERT copy were trainable, not its pooler. The frozen
 v2 text embeddings fed the MLP; its 32 × 24 predictions stayed in FP16
@@ -1754,7 +1754,7 @@ is a concrete failure of high cosine to count atoms.
 
 ## Recovery and verification
 
-[Recovery commands](../README.md#m4-re-encoded-consensus-and-dual-memory-decoding).
+[Recovery commands](https://github.com/six-ssp/T2S-Text2Smiles/blob/d0938caaac6e0c3adf3d0a0068dc664e3187e33e/README.md#m4-re-encoded-consensus-and-dual-memory-decoding).
 Native torch 2.14.1+cu130, transformers 5.24.1, NumPy 2.4.6,
 RDKit 2026.9.3, SELFIES 2.2.0, diffusers 0.43.0, timm 1.0.32,
 fcd_torch 1.0.7. M1–M3 were restored, not retrained. M0 report SHA-256
