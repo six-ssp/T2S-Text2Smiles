@@ -130,6 +130,15 @@ Both arms apply the same joint 512-token budget. If a list cannot be scored join
 
 ### Validation-selected ranking
 
+The [shared alternative](UNIFIED_BACKBONE.md) preserves this grid as a control. Its prompt-conditioned variant uses a 32,932-parameter gate instead. Both share one frozen encoder across proposal, alignment and verification, reducing the text subsystem from 1,011,979,266 parameters to 357,687,298 or 357,720,230 respectively.
+
+| Official panel | Independent neuro | U-Grid | U-Gate |
+| :-- | --: | --: | --: |
+| ChEBI-20 3300 | 1791 (54.27%) | 1770 (53.64%) | 1750 (53.03%) |
+| PCDes 3000 | 934 (31.13%) | 956 (31.87%) | 972 (32.40%) |
+
+Grid minus independent (95% paired cluster interval, percentage points): ChEBI-20 −0.636 [−1.424, +0.152], PCDes +0.733 [−0.033, +1.503]. Neither establishes non-inferiority. Gate minus grid: −0.606 [−1.030, −0.182] on ChEBI-20 and +0.533 [−0.067, +1.136] on PCDes. The learned policy did not consistently improve ranking.
+
 For a candidate, compute `a × LM + cosine + b × consensus + d × verifier`. LM is sequence log probability divided by decoded length to the power 0.6. Cosine comes from frozen text and re-encoded molecule projections. Consensus averages radius-2 bit Morgan similarity over the other 15 draws. Verifier scores are standardized per prompt with a standard-deviation floor of 0.25 and clipped to ±3.
 
 The grid uses `a ∈ {0.125, 0.25, 0.5, 1}`, `b ∈ {0, 0.10, 0.25}` and `d ∈ {0.05, 0.10, 0.15, 0.25, 0.35}` for verifier arms; alignment alone fixes `d = 0`. Select on 512 validation prompts by strict hits, bit Morgan, then grid order.

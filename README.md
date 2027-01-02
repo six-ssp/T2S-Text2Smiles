@@ -24,6 +24,17 @@ The shared generator is pretrained on a broad corpus. ChEBI-20 and PCDes then us
 
 ## Main results
 
+The [single-backbone comparison](docs/UNIFIED_BACKBONE.md) shares one frozen generator encoder across all three roles. With a learned gate the text subsystem contains **357,720,230** parameters instead of **1,011,979,266** (−64.65%, including task heads). Counting the generator and molecular autoencoder as well, the reduction is **55.08%**.
+
+| Official panel | Independent neuro | U-Grid | U-Gate |
+| :-- | --: | --: | --: |
+| ChEBI-20 3300 | 1791 (54.27%) | 1770 (53.64%) | 1750 (53.03%) |
+| PCDes 3000 | 934 (31.13%) | 956 (31.87%) | 972 (32.40%) |
+
+Grid minus independent (95% paired cluster interval, percentage points): ChEBI-20 −0.636 [−1.424, +0.152], PCDes +0.733 [−0.033, +1.503]. Neither establishes non-inferiority. Gate minus grid: −0.606 [−1.030, −0.182] on ChEBI-20 and +0.533 [−0.067, +1.136] on PCDes. The learned policy did not consistently improve ranking.
+
+See the [paired tests](docs/BENCHMARKS.md#shared-encoder-comparison). Tables 1 and 2 below describe the independent system.
+
 Each row uses a policy fixed on validation. **Strict Exact** compares RDKit canonical isomeric SMILES. InChI agreement is a separate compatibility measure. Rows with a verifier include latent alignment and use the same candidate bank as the alignment row.
 
 ### Table 1 · ChEBI-20 molecule generation

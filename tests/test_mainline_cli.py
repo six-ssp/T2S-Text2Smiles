@@ -43,7 +43,7 @@ def relative_targets(text):
 
 def test_public_surface():
     docs = [ROOT / "README.md", *(ROOT / "docs" / (name + ".md")
-                                   for name in ("ARCHITECTURE", "BENCHMARKS", "REPRODUCIBILITY"))]
+                                   for name in ("ARCHITECTURE", "BENCHMARKS", "REPRODUCIBILITY", "UNIFIED_BACKBONE"))]
     for path in MODULES + CONFIGS + docs:
         text = path.read_text(encoding="utf8")
         assert not INTERNAL.search(text), path
@@ -158,6 +158,8 @@ def test_public_recipes_match_effective_production(monkeypatch):
     import m9_3_verifier
 
     recipes = {path.stem: yaml.safe_load(path.read_bytes()) for path in CONFIGS}
+    import unified_train
+    assert recipes.pop("unified_backbone") == unified_train.recipe()
     assert recipes.keys() == {"corpus_and_vae", "generator_chebi20", "verifier"}
     assert train_vae_m9.CONFIG == train_align_v5.CONFIG
     shared = yaml.safe_load(train_vae_m9.CONFIG.read_bytes())

@@ -6,6 +6,30 @@
 
 **Reading the results.** On ChEBI-20, the RDKit verifier selected 1,791 correct structures out of 3,300, compared with 1,700 for the matched SMILES-only model. On PCDes the ordering reversed: 934 versus 944 out of 2,998. These are single-training-run results. No rule was changed after observing its test score.
 
+## Shared-encoder comparison
+
+The [single-backbone protocol](UNIFIED_BACKBONE.md) uses the same proposal banks and evaluation panels. The independent system deploys 1,011,979,266 text and task parameters; the fixed-grid and learned-gate variants deploy 357,687,298 and 357,720,230 respectively. The independent results below are not measurements of the shared model.
+
+| Panel | Independent neuro | U-Grid | U-Gate |
+| :-- | --: | --: | --: |
+| ChEBI-20 3273 | 1791 (54.72%) | 1770 (54.08%) | 1750 (53.47%) |
+| ChEBI-20 3300 | 1791 (54.27%) | 1770 (53.64%) | 1750 (53.03%) |
+| PCDes 2980 | 934 (31.34%) | 956 (32.08%) | 972 (32.62%) |
+| PCDes 2998 | 934 (31.15%) | 956 (31.89%) | 972 (32.42%) |
+| PCDes 3000 | 934 (31.13%) | 956 (31.87%) | 972 (32.40%) |
+| PCDes 570 | 83 (14.56%) | 86 (15.09%) | 86 (15.09%) |
+
+Strict Exact, paired by row. Intervals use 10,000 normalized-description cluster draws; p-values are two-sided exact McNemar tests without multiplicity adjustment. The first system in each comparison is the numerator of the difference.
+
+| Official panel | Comparison | Wins/losses | Δ (pp) | 95% CI (pp) | Exact p |
+| :-- | --: | --: | --: | --: | --: |
+| ChEBI-20 3300 | Grid − independent | 76/97 | -0.636 | [-1.424, +0.152] | 0.12813 |
+| ChEBI-20 3300 | Gate − Grid | 16/36 | -0.606 | [-1.030, -0.182] | 0.00779 |
+| PCDes 3000 | Grid − independent | 81/59 | +0.733 | [-0.033, +1.503] | 0.07555 |
+| PCDes 3000 | Gate − Grid | 50/34 | +0.533 | [-0.067, +1.136] | 0.10114 |
+
+These single-run results do not establish non-inferiority. The learned gate lost 20 hits on ChEBI-20 and gained 16 on PCDes. See the [full controls, retrieval, diagnostics and caveats](UNIFIED_BACKBONE.md#locked-comparison). Both policies were fixed before test scoring. A nullable reference reader preserved all ChEBI-20 prompts after an input failure, with no new policy selection.
+
 ## Identity audit
 
 We canonicalize with RDKit before filtering. A match on **any** full InChIKey, 14-character connectivity block or available numeric source CID excludes a candidate from the shared training pools. Connectivity also excludes stereoisomers sharing a skeleton. Dataset row identifiers are not CIDs.

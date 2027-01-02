@@ -1,0 +1,37 @@
+seed: 42
+precision: fp16
+align:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  first_layer: 0
+  epochs: {chebi20: 20, pcdes: 15}
+  batch_size: 128
+  replay: 0.15
+  lr: 0.0002
+  head_lr: 0.0005
+  margin: 0.10
+  hinge: 0.25
+verifier:
+  rank: 32
+  alpha: 64
+  dropout: 0.10
+  first_layer: 4
+  epochs: 3
+  batch_size: 8
+  grad_accum: 2
+  lr: 0.0002
+  head_lr: 0.0003
+  margin: 0.50
+  hinge: 0.20
+warmup: 0.05
+floor: 0.1
+weight_decay: 0.01
+clip: 1.0
+gate:
+  width: 32
+  prior: [0.25, 1.0, 0.10, 0.15]
+  temperatures: [0.05, 0.15, 0.35]
+  penalties: [0.01, 0.10, 1.0]
+  steps: 120
+  lr: 0.003
