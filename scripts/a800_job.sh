@@ -23,7 +23,7 @@ case ${1:-} in
       export T2S_REVISION=$(git rev-parse HEAD)
       log=$work/logs/$name
       echo running >\$log.exit
-      (set -eo pipefail; df -h / /root/autodl-tmp; du -sh $work; bash -eo pipefail -c $payload) >\$log.log 2>&1
+      (set -eo pipefail; df -h / /root/autodl-tmp; [[ $name == m10_* ]] || du -sh $work; bash -eo pipefail -c $payload) >\$log.log 2>&1
       echo \$? >\$log.exit"
     printf -v line 'bash -c %q' "$job"
     printf -v launch 'tmux new-session -d -s %s %q' "$name" "$line"

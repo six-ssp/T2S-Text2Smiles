@@ -13,6 +13,19 @@ from torch.nn import functional as F
 from .hybrid_decoder import ChemicalLatentHybridDecoder
 
 
+class EOSCalibration(nn.Linear):
+    """Opt-in yes/no readout; historical generators gain no state-dict entries."""
+
+    def __init__(self, width):
+        super().__init__(width, 2)
+        nn.init.zeros_(self.weight)
+        nn.init.zeros_(self.bias)
+
+    def forward(self, hidden):
+        yes, no = super().forward(hidden).float().unbind(-1)
+        return yes - no
+
+
 class TextToMolBridge(nn.Module):
     """Predict standardized posterior means by attending to live text tokens."""
 
@@ -101,15 +114,18 @@ class DualSpaceChemGenerator(ChemicalLatentHybridDecoder):
         cosine = F.cosine_similarity(pred.mean(1), target.mean(1), dim=-1).mean()
         return l1 + .5*(1-cosine), cosine
 
-    def memory(self, ids, attention_mask, mode_id=0, drop_bridge=False, *, return_latents=False):
+    def memory(self, ids, attention_mask, mode_id=0, drop_bridge=False, *, return_latents=False,
+               skip_bridge=False):
         """Order: one spelling-mode token, K chemical slots, unpooled text."""
         _, seq = self.text(ids, attention_mask)
         txt = self.text_proj(seq) + self.text_type_emb
         txt_pad = ~attention_mask.bool()
         modes = torch.as_tensor(mode_id, dtype=torch.long, device=ids.device).expand(len(ids))
         mode = self.mode_emb(modes).unsqueeze(1)
-        z_pred = self.bridge(txt, txt_pad)
-        if drop_bridge:
+        if skip_bridge and return_latents:
+            raise ValueError("Skipped bridge cannot return a prediction")
+        z_pred = None if skip_bridge else self.bridge(txt, txt_pad)
+        if drop_bridge or skip_bridge:
             chem = self.null_chem_mem.expand(len(ids), -1, -1)
         else:
             mu_pred = z_pred.float()*self.z_std + self.z_mean
@@ -121,8 +137,8 @@ class DualSpaceChemGenerator(ChemicalLatentHybridDecoder):
         pad = F.pad(txt_pad, (1+chem.size(1), 0), value=False)
         return (mem, pad, z_pred) if return_latents else (mem, pad)
 
-    def forward(self, ids, attention_mask, prefix, mode_id=0, drop_bridge=False):
-        mem, pad = self.memory(ids, attention_mask, mode_id, drop_bridge)
+    def forward(self, ids, attention_mask, prefix, mode_id=0, drop_bridge=False, *, skip_bridge=False):
+        mem, pad = self.memory(ids, attention_mask, mode_id, drop_bridge, skip_bridge=skip_bridge)
         return self._prefix_logits(mem, pad, prefix)
 
     def compute_loss(self, ids, attention_mask, target, z_target, z_valid_mask, mode_id=0,
@@ -163,19 +179,20 @@ class DualSpaceChemGenerator(ChemicalLatentHybridDecoder):
     @torch.no_grad()
     def decode_beam(self, ids, attention_mask, bos_id, eos_id, beam_size=5,
                     length_penalty=.6, max_len=None, *, mode_id=0, drop_bridge=False,
-                    return_trace=False):
+                    return_trace=False, skip_bridge=False):
         if self.training:
             raise RuntimeError("Call eval() before cached inference")
         if max_len is not None and max_len < 2:
             raise ValueError("Need at least BOS and EOS")
-        mem, pad = self.memory(ids, attention_mask, mode_id, drop_bridge)
+        mem, pad = self.memory(ids, attention_mask, mode_id, drop_bridge, skip_bridge=skip_bridge)
         return self._beam_from_memory(ids, mem, pad, bos_id, eos_id, beam_size,
                                       length_penalty, max_len, return_trace)
 
     def decode_greedy(self, ids, attention_mask, bos_id, eos_id, max_len=None, *,
-                      mode_id=0, drop_bridge=False):
+                      mode_id=0, drop_bridge=False, skip_bridge=False):
         return self.decode_beam(ids, attention_mask, bos_id, eos_id, beam_size=1,
-                                max_len=max_len, mode_id=mode_id, drop_bridge=drop_bridge)[0][:, 0]
+                                max_len=max_len, mode_id=mode_id, drop_bridge=drop_bridge,
+                                skip_bridge=skip_bridge)[0][:, 0]
 
 
 if __name__ == "__main__":

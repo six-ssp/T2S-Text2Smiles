@@ -53,12 +53,29 @@ class ChemicalLatentHybridDecoder(nn.Module):
         return self._prefix_logits(mem, pad, prefix)
 
     def _prefix_logits(self, mem, pad, prefix):
+        return self.lm_head(self.prefix_hidden(mem, pad, prefix))
+
+    def prefix_hidden(self, mem, pad, prefix):
         n = prefix.size(1)
         x = self.emb_drop(self.token_emb(prefix) + self.pos_emb.weight[:n])
         causal = torch.ones(n, n, device=prefix.device, dtype=torch.bool).triu(1)
         out = self.decoder(x, mem, tgt_mask=causal, tgt_key_padding_mask=prefix.eq(self.pad_id),
                            memory_key_padding_mask=pad)
-        return self.lm_head(self.dec_norm(out))
+        return self.dec_norm(out)
+
+    def eos_hidden(self, mem, pad, seq, eos_id, *, hidden=None):
+        """Read *after* EOS, not the state predicting EOS. No extra position."""
+        if seq.ndim != 2 or not 2 <= seq.size(1) <= self.max_len:
+            raise ValueError("Expected complete, untruncated molecules")
+        idx = torch.arange(len(seq), device=seq.device)
+        last = seq.ne(self.pad_id).sum(1) - 1
+        valid = ((last >= 1) & seq[idx, last].eq(eos_id) & seq.eq(eos_id).sum(1).eq(1)
+                 & ~((seq[:, :-1] == self.pad_id) & seq[:, 1:].ne(self.pad_id)).any(1))
+        if not valid.all():
+            raise ValueError("Expected one terminal EOS then right padding")
+        if hidden is None:
+            hidden = self.prefix_hidden(mem, pad, seq)
+        return hidden[idx, last]
 
     def sequence_logprobs(self, ids, attention_mask, z_chem, seq):
         """Raw policy logp, non-pad mask and entropy, all [B*G, T-1].
@@ -154,7 +171,7 @@ class ChemicalLatentHybridDecoder(nn.Module):
                                       length_penalty, max_len, return_trace)
 
     def _beam_from_memory(self, ids, mem, pad, bos_id, eos_id, beam_size,
-                          length_penalty, max_len, return_trace):
+                          length_penalty, max_len, return_trace, *, trace_tokens=False):
         """Cached search shared by the fixed-prior and trainable-bridge generators."""
         b, k = len(ids), beam_size
         if k < 1 or k > self.lm_head.out_features-2:
@@ -168,6 +185,7 @@ class ChemicalLatentHybridDecoder(nn.Module):
         length = ids.new_zeros((b, k))
         done = length.bool()
         parents = []
+        emissions = []
         offset = torch.arange(b, device=ids.device)[:, None]*k
         for i in range(min(max_len or self.max_len, self.max_len)-1):
             x = self.token_emb(seq[:, -1:]) + self.pos_emb.weight[i]
@@ -184,6 +202,8 @@ class ChemicalLatentHybridDecoder(nn.Module):
             parent, token = choice // lp.size(-1), choice % lp.size(-1)
             if return_trace:
                 parents.append(parent)
+                if trace_tokens:
+                    emissions.append(token)
             logp = raw.flatten(1).gather(1, choice)
             length = length.gather(1, parent)
             done = done.gather(1, parent) | token.eq(eos_id)
@@ -196,7 +216,10 @@ class ChemicalLatentHybridDecoder(nn.Module):
                 break
         result = seq.view(b, k, -1), logp/length.clamp_min(1).float().pow(length_penalty)
         if return_trace:
-            return (*result, dict(raw_logp=logp, lengths=length, parents=torch.stack(parents, dim=-1)))
+            trace = dict(raw_logp=logp, lengths=length, parents=torch.stack(parents, dim=-1))
+            if trace_tokens:
+                trace["emissions"] = torch.stack(emissions, dim=-1)
+            return (*result, trace)
         return result
 
     def decode_greedy(self, ids, attention_mask, z_chem, bos_id, eos_id, max_len=None):

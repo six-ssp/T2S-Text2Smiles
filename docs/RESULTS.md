@@ -1,5 +1,14 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M10-Pilot · Validation-Only Falsification
+
+**Keep M9-2.** A stopped before training: the frozen four-way stack replayed
+at 274/512 in FP16 versus 275/512 sealed (Raw 249, Oracle 369, dropped 251
+matched). A is **indeterminate**, not a measured loss. B failed Gate 1:
+true-plan greedy 123/256 versus null 116 and same-length shuffle 111
+(+7 and +12; both needed +13). No Gate 2 training or test evaluation.
+See the [paired validation report](M10_PILOT_REPORT.md).
+
 ## M9-3 · Supervised PCDes (Table 2)
 
 The [supervised protocol](M9_3_RUN.md) preserves the Broad test firewall.
