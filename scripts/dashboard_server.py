@@ -894,7 +894,8 @@ def load_artifacts(root):
     runs.update(m82_artifacts(root / "m8_2" / "runs", read, errors))
     evaluation = m9_archive(root / "m9_1", runs, read, errors)
     m92 = m92_archive(root / "m9_2", read, errors)
-    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation, m92=m92)
+    m93 = m93_archive(root / "m9_3", read, errors)
+    return dict(m0=stats, runs=runs, v1_diag=diag, errors=errors, m7_version=2, m9_eval=evaluation, m92=m92, m93=m93)
 
 
 PROGRESS = re.compile(r"\bepoch=(\d+)(?:/(?P<epochs>\d+))?\s+batch=(?P<batch>\d+)/(?P<steps>\d+)")
@@ -1195,7 +1196,136 @@ def m82_remote(sections, run):
     return stages
 
 
+M93_EVAL = "stage9_m9_3"
+M93_TRAIN = ("stage9_3_align_pcdes", "stage9_3_dualspace_pcdes", "stage9_3_oof_A", "stage9_3_oof_B")
+M93_FILES = {key:key+"/metrics.json" for key in M93_TRAIN}
+M93_FILES.update({f"stage9_3_{arm}":f"stage9_3_verifier_pcdes/{arm}_pcdes/metrics.json"
+                  for arm in ("neuro_symbolic", "smiles_only")})
+M93_FILES[M93_EVAL] = M93_EVAL+"/status.json"
+M93_PLAN = ("领域对齐", "生成器精调", "折外 A", "折外 B", "神经符号验证器", "仅 SMILES 验证器", "验证锁定与终评")
+M93_PANELS = ("pcdes_test_eligible", "pcdes_test_2998", "pcdes_test_3000", "pcdes_570")
+
+
+def m93_summary(reports):
+    result = {}
+    for key in M93_FILES:
+        r = section(reports, key)
+        if not r:
+            continue
+        if key == M93_EVAL:
+            result[key] = {k:r.get(k) for k in ("phase", "decoder", "complete", "weights_sha256", "tables")}
+            continue
+        live = section(r, "live")
+        epochs = positive(r.get("planned_epochs"))
+        steps = positive(r.get("steps_per_epoch"))
+        step = positive(r.get("global_step")) or positive(live.get("global_step"))
+        row = dict(live, steps=steps, global_step=step)
+        if step and positive(r.get("elapsed")) and positive(live.get("batch")):
+            row["seconds"] = r["elapsed"]/step*live["batch"]
+        history = r.get("history") or []
+        val = next((number(v["val_exact_256"]) for v in reversed(history)
+                    if isinstance(v, dict) and "val_exact_256" in v), None)
+        item = batch_progress(row, epochs)
+        item.update(complete=bool(r.get("training_complete")), exact=val,
+                    mean_r1=number(r.get("best_metric")), elapsed=number(r.get("elapsed")))
+        if key in M93_TRAIN[2:] and item["complete"] and not section(reports, key+"_seal"):
+            beam = section(reports, key+"_beam")
+            parts = beam.get("parts") or [{}]
+            decoded = number(parts[-1].get("end")) or 0
+            n = positive(section(beam,"setup").get("count")) or 3072
+            item.update(batch_progress(dict(epoch=1, batch=decoded, steps=n, seconds=beam.get("seconds")), 1))
+            item.update(complete=False, mining=True)
+        result[key] = item
+    return result
+
+
+def m93_archive(folder, read, errors):
+    if not (folder/"SHA256SUMS").exists():
+        return {}
+    try:
+        pins = {path:h for h,path in (line.split() for line in
+                (folder/"SHA256SUMS").read_text(encoding="ascii").splitlines())}
+
+        def verified(name):
+            path = "runs/"+name
+            digest = hashlib.sha256()
+            report = read(folder/path, digest)
+            if not report or digest.hexdigest() != pins[path]:
+                raise ValueError("unverified "+path)
+            return report
+
+        reports = {key:verified(name) for key,name in M93_FILES.items()}
+        for key in M93_TRAIN[2:]:
+            reports[key+"_seal"] = verified(key+"/seal.json")
+        final = verified(M93_EVAL+"/metrics.json")
+        status = reports[M93_EVAL]
+        if (not final["complete"] or not status["complete"] or final["weights_sha256"] != status["weights_sha256"]
+                or status["weights_sha256"] != pins["runs/"+M93_EVAL+"/weights.json"]
+                or any(final[k]["count"] != n for k,n in zip(M93_PANELS[1:],(2998,3000,570)))):
+            raise ValueError("M9-3 lock or membership mismatch")
+        return m93_summary(reports)
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        errors.append(f"m9_3: {exc}")
+        return {}
+
+
+def m93_progress(reports, data, health, fresh, at):
+    keys = list(M93_FILES)
+    stage = max(i for i,k in enumerate(keys) if reports.get(k))
+    key = keys[stage]
+    row = reports[key]
+    complete = bool(section(reports, M93_EVAL).get("complete"))
+    job = next((s for s in data.get("tmux", []) if s.startswith("m93_") and s != "m93_pytest"), "")
+    running = bool(job) and not complete
+    active = running and fresh
+    # A800 full paragraphs: estimate teacher training and B16 mining separately.
+    durations = [460,2060,1450,1450,1950,1950,2250]
+    pct = 100. if row.get("complete") else number(row.get("phase_pct")) or 0.
+    left = number(row.get("phase_eta_sec"))
+    if stage in (2,3) and not row.get("complete"):
+        if row.get("mining"):
+            pct = 34 + .66*pct
+        else:
+            pct *= .34
+            left = left+960 if left is not None else None
+    if key == M93_EVAL and not complete:
+        order = ("greedy","raw10","raw16","aug10","aug16","dropped_greedy","dropped_raw16")
+        phase, decoder = row.get("phase"), row.get("decoder")
+        i = order.index(decoder) if decoder in order else 0
+        pct = {"val":3*i,"sealed":24,"pcdes":25+13*i,"metrics":92}.get(phase,0)
+    if stage >= 5 and positive(section(reports,keys[4]).get("elapsed")):
+        durations[5] = positive(reports[keys[4]]["elapsed"])
+    if left is None:
+        left = durations[stage]*(1-pct/100)
+    parts = []
+    for i,label in enumerate(M93_PLAN):
+        fraction = 100 if i < stage else pct if i == stage else 0
+        parts.append(dict(label=label, progress_pct=fraction, estimated_duration_sec=durations[i],
+                          status="done" if fraction >= 100 else "running" if i == stage and running else "pending",
+                          remaining_sec=left if i == stage and active else None))
+    progress = sum(t*p["progress_pct"] for t,p in zip(durations,parts))/sum(durations)
+    remaining = left+sum(durations[stage+1:]) if active else None
+    finish = None
+    if remaining is not None and remaining < 365*86400:
+        end = at+timedelta(seconds=max(0,remaining-(health["snapshot_age_sec"] or 0)))
+        finish = end.astimezone(timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+    caption = M93_PLAN[stage]+(" · Beam-16 挖掘" if row.get("mining") else "")
+    info = dict(row, milestone="M9-3", stage="eval" if key == M93_EVAL else key,
+                active_run=key, job=job or "M9-3", detail=caption, running=running, fresh=fresh, complete=complete,
+                remote_health=health, unit="prompt" if row.get("mining") else "batch", phase_pct=pct,
+                pipeline_stages=parts, pipeline_pct=progress, pipeline_eta_sec=remaining,
+                phase_eta_sec=left if active else None, estimated_finish_local=finish)
+    if not active:
+        info["epoch_eta_sec"] = None
+    return info
+
+
 M9_SCAN = '; echo; echo __M9_FREE__; df -B1 --output=avail "$root" | tail -1'
+M93_SCAN = dict(M93_FILES)
+for key in M93_TRAIN[2:]:
+    M93_SCAN.update({key+"_seal":key+"/seal.json", key+"_beam":key+"/beam.progress.json"})
+M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{file}" 2>/dev/null || true'
+                   for key,file in M93_SCAN.items())
 M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{file}" 2>/dev/null || true'
                    for key, file in M92_FILES.items())
 M9_SCAN += "".join(f'; echo; echo __{key}__; cat "$root/runs/{key}/{file}" 2>/dev/null || true'
@@ -1278,7 +1408,13 @@ def parse_remote(output):
                 m92[key] = m92_summary(key, report)
         except (ValueError, KeyError, TypeError):
             continue
-    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo, m82=m82,
+    m93 = {}
+    for key in M93_SCAN:
+        try:
+            m93[key] = decode(sections.get(key) or "{}")
+        except ValueError:
+            continue
+    return dict(gpu=gpu, tmux=sessions, logs=logs, active_log=active_log, grpo=grpo, m82=m82, m93=m93_summary(m93),
                 m9=m9, m92=m92, free_bytes=number(sections.get("M9_FREE")),
                 run=run, tail=tail, checkpoints=sections["CHECKPOINTS"].splitlines())
 
@@ -1326,6 +1462,8 @@ def merge_snapshot(base, snap):
         data["free_bytes"] = None
         data["free_gib"] = number(snap["free_gib"])
     m92 = m92_reports(snap)
+    if isinstance(snap.get("m93"), dict):
+        data["m93"] = {k:v for k,v in snap["m93"].items() if k in M93_FILES and isinstance(v,dict)}
     if m92 or "m92" in snap:
         data["m92"] = m92
     if isinstance(snap.get("gpu"), dict):
@@ -1736,6 +1874,9 @@ def build_progress(colab, local=None, at=None):
     age = health["snapshot_age_sec"]
     fresh = health["online"] and (age is None or age <= 180)
     data = section(colab, "last_ok_data")
+    m93 = {**section(data, "m93"), **section(local, "m93")}
+    if any(m93.get(k) for k in M93_FILES):
+        return m93_progress(m93, data, health, fresh, at)
     reports = {**m92_reports(data), **section(local, "m92")}
     name, running, key, row, summary, run, tail = active_context(data, reports)
     saved = section(reports, key)

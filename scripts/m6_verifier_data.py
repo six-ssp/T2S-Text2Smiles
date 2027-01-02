@@ -200,7 +200,8 @@ def variants(mol, rng, stats, cue):
         yield family, smiles, spec
 
 
-def assemble(item, pool, denied, all_paired, encoder=None, beam_source="fold_d", beam_limit=3):
+def assemble(item, pool, denied, all_paired, encoder=None, beam_source="fold_d", beam_limit=3,
+             max_prompt=222):
     """Defaults reproduce M6. M7 can spend one extra slot on an admissible beam."""
     if beam_limit not in (3, 4):
         raise ValueError("Reserve two edit slots and at least one real neighbor")
@@ -208,7 +209,7 @@ def assemble(item, pool, denied, all_paired, encoder=None, beam_source="fold_d",
     row, prompt, beams = item
     source = beam_source if beams is not None else row["source"]
     gold, own, mol = identity(row["smiles"], row["inchikey"])
-    if own in denied or not 0 < len(prompt) <= 222:
+    if max_prompt not in (222, 382) or own in denied or not 0 < len(prompt) <= max_prompt:
         raise ValueError("Invalid or blocked anchor")
     cue, graph = stereo_cue(row["description"]), edits.connectivity(mol)
     rng = random.Random(digest(f"edit:{SEED}:{own}"))

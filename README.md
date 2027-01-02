@@ -15,6 +15,29 @@
 
 </div>
 
+## M9-3 · Supervised PCDes (Table 2)
+
+The supervised PCDes branch starts from the protected M9-2 **Broad**
+checkpoint, not the ChEBI-tuned generator that achieved **54.72%**.
+On the official KV-PLM test split, SMILES-only reranking achieved
+**944/2,998 strict matches (31.49%)**. Align-PCDes and the RDKit
+verifier each achieved 934 (31.15%). The paired difference between
+the verifiers was inconclusive (exact McNemar p = .387).
+
+| PCDes strict Exact | Raw B16 | Two-root | Align-PCDes | SMILES-only | RDKit | Oracle@16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Eligible · 2,980 | 30.87% | 31.24% | 31.34% | 31.68% | 31.34% | 48.19% |
+| Non-wildcard · 2,998 | 30.69% | 31.05% | 31.15% | 31.49% | 31.15% | 47.90% |
+| Raw · 3,000 | 30.67% | 31.03% | 31.13% | 31.47% | 31.13% | 47.87% |
+| Matched · 570 | 14.91% | 14.74% | 14.56% | 14.91% | 14.56% | 24.74% |
+
+All four panels use one locked trace. The 2,998 non-wildcard rows
+include one reference that failed RDKit sanitization, scored as a miss.
+No supervised training key intersected PCDes validation or test. Earlier
+pretraining excluded official test identities but not validation as a
+whole. See [split audit and reproduction](docs/M9_3_RUN.md) and
+[retrieval, generation and paired intervals](docs/M9_3_METRICS.md).
+
 ## M9-2 · Native-384 text-to-molecule generation
 
 One BiomedBERT-large generator produced **1,622/3,273 exact molecules

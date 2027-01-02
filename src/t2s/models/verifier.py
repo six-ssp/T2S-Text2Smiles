@@ -35,9 +35,16 @@ def load_tokenizer(text_model_name=SCIBERT):
     return tok
 
 
+def prompt_limit(tokenizer):
+    """Opt in per tokenizer; old checkpoints retain the original 224 positions."""
+    limit = getattr(tokenizer, "t2s_text_length", MAX_PROMPT + 2)
+    if limit not in (224, 384):
+        raise ValueError("Unknown text position budget")
+    return limit - 2
+
+
 def encode_prompt(tokenizer, text):
-    """Same 224 WordPiece limit as the hybrid, less CLS and SEP."""
-    return tokenizer.encode(text, add_special_tokens=False, truncation=True, max_length=MAX_PROMPT)
+    return tokenizer.encode(text, add_special_tokens=False, truncation=True, max_length=prompt_limit(tokenizer))
 
 
 def collate_pairs(pairs, tokenizer, arm, device):
@@ -51,7 +58,7 @@ def collate_pairs(pairs, tokenizer, arm, device):
     sep = tokenizer.sep_token_id
     ids, lengths, boundaries = [], [], []
     for prompt, smiles, symbols in pairs:
-        if not smiles or len(prompt) > MAX_PROMPT or len(prompt)+len(smiles)+len(symbols)+4 > MAX_PAIR:
+        if not smiles or len(prompt) > prompt_limit(tokenizer) or len(prompt)+len(smiles)+len(symbols)+4 > MAX_PAIR:
             raise ValueError("Ineligible pair: abstain for the entire prompt")
         row = [tokenizer.cls_token_id, *prompt, sep]
         boundaries.append(len(row))

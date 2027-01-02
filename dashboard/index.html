@@ -299,6 +299,11 @@ summary:hover{color:var(--mint)}
 </section>
 <div class="sectionhead" id="currentHeading"><h2 class="heading"><svg class="icon"><use href="#pulse"/></svg>当前活跃代 · M9 实时训练曲线</h2>
  <span class="sub">训练与验证指标独立于锁定终评</span></div>
+<section id="m93" hidden>
+ <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-3 · PCDes 监督学习</h2>
+ <span class="sub" id="m93Note"></span></div>
+ <div id="m93Metrics" class="m5Grid"></div>
+</section>
 <section id="m92" hidden>
  <div class="sectionhead"><h2 class="heading"><svg class="icon"><use href="#track"/></svg>M9-2 · 双空间分子生成 Large</h2>
  <span class="sub" id="m92Note"></span></div>
@@ -532,7 +537,7 @@ function liveOverview(){
  alert.textContent=warnings.length?'监控告警 · '+[...warnings,h.error].filter(Boolean).join(' · '):'';
  const pipeline=p.pipeline_stages||[],decoding=p.unit==='prompt';
  const status=p.complete?'已完成':!p.fresh?'非实时':p.running?'运行中':'等待任务';
- const run=pipeline.length?'M9-2':p.active_run||hostLabel();
+ const run=p.milestone||(pipeline.length?'M9-2':p.active_run||hostLabel());
  const progress=percent(p.pipeline_pct),eta=p.complete?'已完成':duration(p.pipeline_eta_sec);
  const stamp=p.estimated_finish_local||'—';
  const speed=Number.isFinite(p.sec_per_batch)?fixed(p.sec_per_batch,3)+(decoding?' 秒/条':' 秒/批'):'等待计时';
@@ -670,6 +675,31 @@ function m92Comparison(){
  $('m92Metrics').innerHTML=ev.complete&&ev.scores?table('规范异构 SMILES 精确匹配率',
    ['评估集','纯生成','空间重排','神经符号','仅 SMILES'],Object.entries(panels).map(([k,label])=>
    [label,...['pure','space','neuro','smiles'].map(a=>pct(ev.scores[k]?.[a]))]),'权重按验证集 512 条封存。测试集在历史里程碑中已使用。'):'';
+}
+
+function m93Comparison(){
+ const reports={...remote?.m93,...state.local?.m93};
+ $('m93').hidden=!Object.keys(reports).length;
+ if($('m93').hidden)return;
+ const a=reports.stage9_3_align_pcdes,g=reports.stage9_3_dualspace_pcdes;
+ const ev=reports.stage9_m9_3||{},t=ev.tables||{};
+ $('m93Note').textContent=ev.complete?'终评完成 · SHA-256 '+(ev.weights_sha256||'').slice(0,12):
+   ev.weights_sha256?'权重已封存 · 正在终评':'仅用验证集选择模型与权重';
+ const labels={pcdes_test_eligible:'可编码',pcdes_test_2998:'非占位行',pcdes_test_3000:'官方全集',pcdes_570:'配对切片'};
+ const panels=Object.keys(labels).filter(k=>t[k]);
+ const label=k=>labels[k]+' · '+size(t[k].count);
+ const rec=(r,d)=>[1,5,10].map(i=>pct(r?.[d+'_r@'+i])).join(' / ');
+ const view=panels.length?table('表 2A · 双向检索',['评估集','模型','文本 → 分子','分子 → 文本'],
+   panels.flatMap(k=>['zero_shot','supervised'].map(m=>[label(k),m==='zero_shot'?'零样本':'监督',
+   rec(t[k].retrieval?.[m],'t2m'),rec(t[k].retrieval?.[m],'m2t')])),'依次为 R@1 / 5 / 10。无法编码的分子计为未命中。')+
+   table('表 2B · 规范异构 SMILES 精确匹配率',['评估集','纯生成','对齐','仅 SMILES','神经符号','候选上限'],
+   panels.map(k=>[label(k),...['pure','space','smiles','neuro'].map(m=>pct(t[k].exact?.[m])),pct(t[k].oracle)]),
+   '按验证集 512 条锁定规则。配对切片的 M9-2 零样本对齐基线为 12.63%。'):
+   table('验证集进展',['模型','轮次','指标','当前记录'],[
+   ['领域对齐',size(a?.epoch),'最佳双向 R@1',pct(a?.mean_r1)],
+   ['生成器',size(g?.epoch),'最近 256 条精确匹配率',pct(g?.exact)]],
+   'ChEBI-20 与 PCDes 使用不同的监督数据，结果分表呈现。');
+ $('m93Metrics').innerHTML=view;
 }
 
 function prepareM9(){
@@ -1434,6 +1464,7 @@ function render(snapshot){
  state=snapshot; remote=state.colab.last_ok_data; live=remote?.run; runs={...state.local.runs,...remote?.grpo};
  liveOverview();
  m92Comparison();
+ m93Comparison();
  prepareM9();
  prepareM82();
  // A page reload can precede the coordinator's dashboard service restart.

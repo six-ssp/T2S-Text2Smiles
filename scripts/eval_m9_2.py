@@ -49,8 +49,8 @@ def source_hash():
     return digest_json({p: sha(vae.ROOT/p) for p in paths})
 
 
-def select(pred, bank, signals, refs):
-    pure = max(m8.PURE, key=lambda k: m8.legacy.quality(quick(pred[k], refs)))
+def select(pred, bank, signals, refs, *, pure_candidates=m8.PURE):
+    pure = max(pure_candidates, key=lambda k: m8.legacy.quality(quick(pred[k], refs)))
     rules, grid = dict(pure=pure), {}
     for key, arm in (("space", fusion.CONTROL), ("neuro", fusion.SYMBOLS), ("smiles", fusion.SMILES)):
         grid[key] = []
@@ -125,21 +125,23 @@ class Study:
         vae.write_json(self.folder/"status.json", dict(phase=phase, decoder=decoder,
                        weights_sha256=key, complete=bool(result), scores=display))
 
+    def heldout_plan(self, rules):
+        """M9-2 archives every pure track. Subclasses can restrict decoding to locked rules."""
+        return dict(m8.SEARCH)
+
     @torch.no_grad()
     def search(self, split, descriptions, lock=None):
         if split == "val":
             if lock or self.seal.exists() or self.path.exists():
                 raise ValueError("Already locked")
+            plan = {**m8.SEARCH, **m8.DROP}
         elif split in ("chebi", "pcdes", "probes"):
-            self.checked(lock)
+            plan = self.heldout_plan(self.checked(lock)["rules"])
         else:
             raise ValueError("Unexpected split")
         rows = [dict(text=t) for t in descriptions]
         tokens = self.align.tokenize(rows)
         text = embed_text(self.align, rows, projected=True)
-        plan = dict(m8.SEARCH)
-        if split == "val":
-            plan.update(m8.DROP)
         banks, cursors = {}, {}
         for name, (width, mode, drop) in plan.items():
             if not self.smoke:
@@ -155,7 +157,8 @@ class Study:
                                         progress=path, identity=identity, drop=drop, workers=self.workers, slots=1024)
             cursors[name] = sha(path)
         pred = {k: [row[0] for row in b["groups"]] for k, b in banks.items() if k != "aug10"}
-        pred["marginal"] = m8.marginalize(banks["raw10"], banks["aug10"], self.workers)
+        if "aug10" in banks:
+            pred["marginal"] = m8.marginalize(banks["raw10"], banks["aug10"], self.workers)
         bank = banks["raw16"]
         cos, mask = reencode(self.data, bank["groups"], text.to(self.data.device), workers=self.workers)
         if not torch.equal(mask, bank["scorable"]):
@@ -220,7 +223,12 @@ class Study:
             sealed(path, dict(identity=identity, predictions=pred, groups=bank["groups"],
                               scorable=bank["scorable"].tolist(), cursors=cursors, telemetry=telemetry))
         result, digest = sealed(path)
-        if result["identity"] != identity or set(result["predictions"]) != set((*m8.PURE, *TRACKS)):
+        plan = set(self.heldout_plan(lock["rules"]))
+        expected = (plan - {"aug10"}) | set(TRACKS)
+        if "aug10" in plan:
+            expected.add("marginal")
+        if (result["identity"] != identity or set(result["predictions"]) != expected
+                or set(result["cursors"]) != plan):
             raise ValueError("Trace identity changed")
         for decoder, pin in result["cursors"].items():
             if sha(self.folder/f"{name}_{decoder}.progress.json") != pin:

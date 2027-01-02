@@ -1,5 +1,29 @@
 # Text-guided molecule generation · ChEBI-20 and PCDes
 
+## M9-3 · Supervised PCDes (Table 2)
+
+The [supervised protocol](M9_3_RUN.md) preserves the Broad test firewall.
+It is a separate model from the **54.72% ChEBI-20** generator. The
+preregistered final EMA passed the retention guard. All supervised
+test policies were locked on the same validation subset.
+
+| Official non-wildcard rows (2,998) | Strict Exact | InChI | Bit Morgan | FCD |
+|---|---:|---:|---:|---:|
+| Canon B16 | 920 | 934 | .6291 | .5627 |
+| Pure two-root | 931 | 946 | .6299 | .5831 |
+| Align-PCDes | 934 | 952 | .6379 | .4765 |
+| SMILES-only | 944 | 961 | .6413 | .5073 |
+| RDKit | 934 | 952 | .6377 | .4773 |
+
+Supervised text-to-molecule R@1 increased from 60.24% to 63.98%;
+molecule-to-text R@1 increased from 58.87% to 60.77%. The highest
+observed Exact was 31.49% (31.47% over all 3,000 lines). RDKit versus
+SMILES-only: −0.33 pp, 95% CI −1.00 to +0.33, p = .387. The validation
+leader, Align-PCDes, reached 83/570 against 72/570 for the archived
+Align-v5 zero-shot model (+1.93 pp, 95% CI 0.00 to +3.93, p = .080).
+The [complete tables](M9_3_METRICS.md) distinguish 2,998 non-wildcard
+lines, 2,997 sanitized structures and 2,980 natively encodable targets.
+
 ## M9-2 · Native-384 generation
 
 The [preregistered run](M9_2_RUN.md) retained the strict Broad firewall
