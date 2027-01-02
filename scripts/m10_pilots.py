@@ -1,6 +1,8 @@
 """M10-A natural-list calibration and validation-only controls; independent pilot entry."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
+from copy import copy
 import math
 from multiprocessing import get_context
 import os
@@ -19,7 +21,11 @@ from m10_common import (Firewall, NEURO, ROOT, Run, SEED, _check, clock, cost, d
                         paired, read, read_pt, require, seq_lp, start_cost, vae, write_json)
 from t2s.models.dual_space_generator import DualSpaceChemGenerator, EOSCalibration
 from t2s.models.latent_flow_plan import SharedPlan
-from t2s.utils.chemistry import smiles_to_inchikey
+from t2s.utils.config import resolve_amp_dtype
+
+
+# Locked unadapted retention reference. Do not run the bridge during A.
+RETENTION_BASE = .319421
 
 
 def list_loss(base, residual, gold):
@@ -33,9 +39,30 @@ def gate1(true, null, shuffled, shift):
     return true >= max(null, shuffled)+13 and shift > 0
 
 
+@contextmanager
+def _replay_precision(run, historical):
+    """Only the frozen validation stack sees this AMP factory. Never change Run.amp."""
+    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    require(run.pilot == "a" and run.dtype == torch.float16 and
+            not (matmul.allow_tf32 or cudnn.allow_tf32), "Unexpected pilot precision")
+    if not historical:
+        yield
+        return
+    dtype, scale = resolve_amp_dtype("bf16", "cuda")
+    require(not scale and "A800" in torch.cuda.get_device_name(), "Historical replay requires A800")
+    saved = run.data.amp
+    try:
+        matmul.allow_tf32 = cudnn.allow_tf32 = True
+        run.data.amp = lambda: torch.amp.autocast("cuda", dtype=dtype)
+        yield
+    finally:
+        run.data.amp = saved
+        matmul.allow_tf32 = cudnn.allow_tf32 = False
+
+
 @torch.no_grad()
 def old_stack(run, rows):
-    """Replay only. Never call the historical BF16 kernel or use its models during A."""
+    """Frozen v3 + Align replay; no external signal is written to the proposal bank."""
     import m6_fusion as v1
     from m6_runtime import _consensus
     from m7_fusion import choose
@@ -44,10 +71,11 @@ def old_stack(run, rows):
     from eval_onmanifold_rerank import reencode
     from train_align_v5 import embed_text
 
-    bank = run.bank
+    bank = run.bank.copy()
     text = embed_text(run.align, rows, projected=True)
-    run.data.proj = run.align.project.chem_proj
-    bank["cos"], mask = reencode(run.data, bank["groups"], text.cuda(), workers=run.pool)
+    data = copy(run.data)
+    data.proj = run.align.project.chem_proj
+    bank["cos"], mask = reencode(data, bank["groups"], text.cuda(), workers=run.pool)
     require(torch.equal(mask, bank["scorable"]), "Scorable mask drift")
     bank["mbr"] = torch.tensor(run.pool.map(_consensus, bank["groups"], 8))
     state = read_pt(run.root/NEURO)
@@ -59,9 +87,10 @@ def old_stack(run, rows):
     scores = torch.zeros_like(mask, dtype=torch.float)
     pairs.sort(key=lambda p: sum(map(len, p[0])))
     for batch in vae.batches(pairs, 64):
-        data = v1.collate_pairs([r[0] for r in batch], tok, v1.SYMBOLS, "cuda")
-        with run.amp():
-            values = model(**data)
+        inputs = v1.collate_pairs([r[0] for r in batch], tok, v1.SYMBOLS, "cuda")
+        with data.amp():
+            values = model(**inputs)
+        require(values.isfinite().all(), "Nonfinite reference scores")
         for (_, i, js), value in zip(batch, values.tolist(), strict=True):
             scores[i, js] = value
     return choose(bank, run.val_record["rules"]["neuro"], v1.standardize(scores, mask)), info
@@ -90,18 +119,33 @@ def bases(group, lp):
     return best
 
 
-def controls(run, rows):
+def controls(run, rows, legacy_replay_bf16=False):
     run.status("reference_replay")
     bank = run.bank
     groups = bank["groups"]
     pred = dict(raw=[g[0] for g in groups], drop=[g[0] for g in run.trace("dropped_raw16")["groups"]])
-    pred["stack"], verifier = old_stack(run, rows)
     ref = [r["smiles"] for r in rows]
     hits = {k: metrics.quick(v, ref)["exact_count"] for k, v in pred.items()}
     hits.update(oracle=metrics.oracle(groups, ref)["exact_count"])
-    write_json(run.out/"replay.json", dict(hits=hits, verifier=verifier, precision="fp16",
-               predictions_sha256={k: digest_json(v) for k, v in pred.items()}))
-    require(hits == dict(raw=249, drop=251, stack=275, oracle=369), f"Replay mismatch: {hits}")
+    sealed = dict(raw=249, drop=251, stack=275, oracle=369)
+    audit = dict(sealed=sealed, replays={}, pilot_amp="fp16", pilot_tf32=False)
+    for historical in ([False, True] if legacy_replay_bf16 else [False]):
+        precision = "bf16" if historical else "fp16"
+        with _replay_precision(run, historical):
+            stack, verifier = old_stack(run, rows)
+        require(not torch.backends.cuda.matmul.allow_tf32 and not torch.backends.cudnn.allow_tf32
+                and run.dtype == torch.float16, "Precision leaked from reference")
+        score = metrics.quick(stack, ref)
+        if historical:
+            audit["changed_rows"] = sum(a != b for a, b in zip(stack, pred["stack"], strict=True))
+        pred["stack"] = stack
+        hits["stack"] = score["exact_count"]
+        audit["replays"][precision] = dict(hits=hits.copy(), verifier=verifier, tf32=historical,
+            morgan=score["morgan_fts"], predictions_sha256={k: digest_json(v) for k, v in pred.items()})
+        audit.update(hits=hits.copy(), precision=precision, matched=hits == sealed)
+        write_json(run.out/"replay.json", audit)
+        run.status("replay_scored", precision=precision, hits=hits)
+    require(hits == sealed, f"Replay mismatch: {hits}")
     control = [free(row, raw) for row, raw in zip(groups, bank["raw_logp"].tolist())]
     pred.update(zip(("map_slots", "mbr", "chiral_mbr"), map(list, zip(*control))))
     run.status("free_controls", hits=hits)
@@ -170,7 +214,10 @@ def build_lists(run):
     vectors = []
     for chunk in vae.batches(used, 2048):
         z = run.means([safe[s][1] for s in chunk])
-        vectors.extend(run.align.project.encode_chem(z.float().cuda()).cpu().unbind())
+        with run.amp():
+            emb = run.align.project.encode_chem(z.float().cuda())
+        require(emb.isfinite().all(), "Nonfinite mining features")
+        vectors.extend(emb.float().cpu().unbind())
     vec = dict(zip(used, vectors))
     arms = dict(uniform=[], near=[], hold=[])
     audit = []
@@ -281,19 +328,20 @@ def rescore(run, rows, head, live=False):
     telemetry.update(peak_gib=peak/2**30, fallback=missing, total=total, distinct_paths=unique_paths)
     def restore(d):
         return [d[i] for i in range(len(d))]
-    return restore(pred), restore(candidates), restore(zero), restore(shuffled), telemetry
+    return restore(pred), restore(candidates), restore(zero), restore(shuffled) if live else None, telemetry
 
 
-def pilot_a(run):
+def pilot_a(run, legacy_replay_bf16=False):
     rows = run.val[:512]
-    pred = controls(run, rows)
+    pred = controls(run, rows, legacy_replay_bf16)
     arms = build_lists(run)
-    # From here on only the generator (+ tokenizer) is needed.
-    run.teacher.cpu()
-    run.align.cpu()
+    # Keep only tokenizer and padding helpers. Physically remove all external modules.
+    del run.teacher, run.align.text, run.align.project, run.net.bridge
     torch.cuda.empty_cache()
-    base = run.retention(original=True)
-    report = dict(frozen_nll=base, null_nll=run.retention(), arms={}, telemetry={})
+    report = dict(frozen_nll=RETENTION_BASE, null_nll=run.retention(), arms={}, telemetry={},
+                  primary="near", amp="fp16", tf32=False, bridge=False, list_weight=1.,
+                  graph_map="raw beam-slot probability; token paths unavailable",
+                  shuffle_offset=193, seed=SEED)
     for arm in ("uniform", "near"):
         run.reset()
         head = EOSCalibration(run.net.lm_head.in_features).cuda()
@@ -325,7 +373,7 @@ def pilot_a(run):
     n = live["exact_count"]
     tests = dict(fixed=stats["near"]["exact_count"] >= 270, live=n >= 272, coverage=live["oracle"] >= 364,
                  gain=n-stats["d0"]["exact_count"] >= 10, shuffle=n-stats["shuffle"]["exact_count"] >= 5,
-                 retention=report["near_nll"]-base <= .15,
+                 retention=report["near_nll"]-RETENTION_BASE <= .15,
                  validity=live["validity"] >= stats["stack"]["validity"]-.005)
     strong = n >= 276 and live["oracle"] >= 369
     report.update(gates=tests, verdict=("Strong Go" if strong else "Go") if all(tests.values()) else "No-Go")
@@ -337,7 +385,10 @@ def pilot_a(run):
         return [s if s in group else "" for s, group in zip(ref, g)]
     paired_stats["oracle_live-raw"] = paired(coverage(groups), coverage(run.bank["groups"]), rows)
     write_json(run.out/"paired.json", paired_stats)
-    write_json(run.out/"hits.json", {k: [int(x == y) for x, y in zip(p, ref)] for k, p in pred.items()})
+    hits = {k: [int(metrics.canonical(x) == metrics.canonical(y)) for x, y in zip(p, ref, strict=True)]
+            for k, p in pred.items()}
+    require(all(sum(v) == stats[k]["exact_count"] for k, v in hits.items()), "Strict audit mismatch")
+    write_json(run.out/"hits.json", hits)
     return report
 
 
@@ -381,7 +432,11 @@ def main():
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--pilot", choices=("a", "b"))
     parser.add_argument("--auto-resume", action="store_true")
+    parser.add_argument("--legacy-replay-bf16", action="store_true",
+                        help="A only: repeat frozen validation stack at historical precision")
     args = parser.parse_args()
+    if args.legacy_replay_bf16 and (args.pilot != "a" or args.smoke_test):
+        parser.error("historical precision is restricted to the A reference replay")
     if args.smoke_test:
         return smoke()
     require(args.pilot and args.auto_resume and os.environ["WORK_ROOT"] == str(ROOT), "Use m10_job.sh")
@@ -392,7 +447,7 @@ def main():
         with get_context("fork").Pool(8) as pool:
             run.load(pool)
             if args.pilot == "a":
-                report = pilot_a(run)
+                report = pilot_a(run, args.legacy_replay_bf16)
             else:
                 from m10_b import pilot_b
                 report = pilot_b(run)

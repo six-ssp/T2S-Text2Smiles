@@ -1,5 +1,6 @@
 """No artifacts, network, CUDA or held-out panels required."""
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -155,6 +156,52 @@ def test_exact_length_shuffle_and_disjoint_ha(pilots):
 
 
 def test_forbidden_input_guard(pilots):
-    for name in ("test_rdkit", "test_len256", "chebi_predictions", "pcdes_predictions", "/pcdes/"):
+    for name in ("test_rdkit", "test_len256", "chebi_predictions", "pcdes_predictions", "/pcdes/",
+                 "data/chebi20/test.jsonl", "runs/chebi_raw16.progress_0.pt"):
         with pytest.raises(PermissionError):
             pilots.guard_open("open", (name,))
+
+
+def test_replay_precision_is_opt_in_a_only_and_exception_safe(pilots, monkeypatch):
+    matmul = SimpleNamespace(allow_tf32=False)
+    cudnn = SimpleNamespace(allow_tf32=False)
+    backends = SimpleNamespace(cuda=SimpleNamespace(matmul=matmul), cudnn=cudnn)
+    monkeypatch.setattr(pilots, "torch", SimpleNamespace(
+        backends=backends, float16=torch.float16, cuda=SimpleNamespace(get_device_name=lambda: "A800"),
+        amp=SimpleNamespace(autocast=lambda dev, dtype: (dev, dtype))))
+    run = SimpleNamespace(pilot="a", dtype=torch.float16, data=SimpleNamespace(amp=lambda: "normal"))
+    with pilots._replay_precision(run, False):
+        assert run.data.amp() == "normal" and not matmul.allow_tf32
+    monkeypatch.setattr(pilots, "resolve_amp_dtype", lambda *args: ("historical", False))
+    with pytest.raises(RuntimeError):
+        with pilots._replay_precision(run, True):
+            assert run.data.amp() == ("cuda", "historical") and matmul.allow_tf32 and cudnn.allow_tf32
+            assert run.dtype == torch.float16
+            raise RuntimeError
+    assert not matmul.allow_tf32 and not cudnn.allow_tf32 and run.data.amp() == "normal"
+    run.pilot = "b"
+    with pytest.raises(ValueError):
+        with pilots._replay_precision(run, True):
+            pytest.fail("B must not enter historical replay")
+
+
+def test_fixed_bank_does_not_restore_a_nonexistent_shuffle(pilots, monkeypatch):
+    from contextlib import nullcontext
+    groups = [["CC", "CO"], ["C", "C"]]
+    run = SimpleNamespace(align=SimpleNamespace(tokenize=lambda rows: [[1, 2], [1]]),
+                          bank=dict(groups=groups, logp=torch.tensor([[-1., -2.], [-2., -3.]])),
+                          pool=SimpleNamespace(map=lambda f, items, n: items), ids=bool,
+                          context=lambda rows: None, amp=nullcontext)
+    monkeypatch.setattr(pilots, "start_cost", lambda: 0)
+    monkeypatch.setattr(pilots, "clock", lambda: 0)
+    monkeypatch.setattr(pilots, "cost", lambda *args: {})
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(pilots, "reread", lambda run, head, ctx, lists, enc: [min(g) for g in lists])
+    pred, bank, zero, shuffle, log = pilots.rescore(run, [{}, {}], None)
+    assert bank == groups and pred == zero == ["CC", "C"] and shuffle is None and log["total"] == 3
+
+
+def test_map_sums_raw_slot_mass_but_eos_uses_best_graph_score(pilots):
+    row = ["CC", "CO", "CO"]
+    assert pilots.free(row, [-1, -1.1, -1.2])[0] == "CO"
+    assert pilots.bases(row, [-1, -1.1, -1.2]) == {"CC": -1, "CO": -1.1}

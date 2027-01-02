@@ -46,9 +46,9 @@ def require(ok, message):
 
 def guard_open(event, args):
     if event == "open" and isinstance(args[0], (str, bytes)):
-        name = os.fsdecode(args[0]).lower()
+        name = os.fsdecode(args[0]).lower().replace("\\", "/")
         if any(x in name for x in ("test_rdkit", "test_len", "chebi_predictions", "pcdes_predictions",
-                                    "/pcdes", "/stage9_m9_3/", "/stage9_3_")):
+                                    "chebi20/test", "/chebi_raw", "/pcdes", "/stage9_m9_3/", "/stage9_3_")):
             raise PermissionError("Held-out input prohibited")
 
 
@@ -312,6 +312,8 @@ class Run:
         return bank
 
     def amp(self):
+        require(self.dtype == torch.float16 and not torch.backends.cuda.matmul.allow_tf32
+                and not torch.backends.cudnn.allow_tf32, "Expected FP16 pilot without TF32")
         return torch.amp.autocast("cuda", dtype=self.dtype)
 
     def ids(self, sf):

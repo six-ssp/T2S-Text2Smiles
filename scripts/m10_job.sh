@@ -2,6 +2,7 @@
 # Via: bash scripts/a800_job.sh run m10_a 'bash scripts/m10_job.sh a --auto-resume'
 set -euo pipefail
 [[ ${1:-} =~ ^[ab]$ && ${2:-} == --auto-resume && $WORK_ROOT == /root/autodl-tmp/t2s_work ]]
+[[ $# == 2 || ( $# == 3 && $1 == a && ${3:-} == --legacy-replay-bf16 ) ]]
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 run=$WORK_ROOT/runs/stage10_pilot_$1
 save=$WORK_ROOT/checkpoints/stage10_pilot_$1
@@ -22,7 +23,7 @@ export M10_START=$(cat "$run/start")
 remaining=$((M10_START + 9870 - $(date +%s)))
 [[ $remaining -gt 0 && $remaining -le 9870 ]]
 rc=0
-timeout -k 10 "$remaining" python scripts/m10_pilots.py --pilot "$1" --auto-resume || rc=$?
+timeout -k 10 "$remaining" python scripts/m10_pilots.py --pilot "$1" "${@:2}" || rc=$?
 if [[ $rc == 124 || $rc == 137 ]]; then
   printf '{"phase":"indeterminate","reason":"budget watchdog","start":%s,"cap_s":9900}\n' "$M10_START" >"$run/status.tmp"
   mv "$run/status.tmp" "$run/status.json"

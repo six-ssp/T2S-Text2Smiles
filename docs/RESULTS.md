@@ -2,12 +2,25 @@
 
 ## M10-Pilot · Validation-Only Falsification
 
-**Keep M9-2.** A stopped before training: the frozen four-way stack replayed
-at 274/512 in FP16 versus 275/512 sealed (Raw 249, Oracle 369, dropped 251
-matched). A is **indeterminate**, not a measured loss. B failed Gate 1:
-true-plan greedy 123/256 versus null 116 and same-length shuffle 111
-(+7 and +12; both needed +13). No Gate 2 training or test evaluation.
-See the [paired validation report](M10_PILOT_REPORT.md).
+**Keep M9-2. Neither proposal met its preregistered thresholds.** The
+frozen stack replayed at 274/512 under FP16 and **275/512** under the
+authorized historical BF16/TF32 setting (Raw 249, Oracle 369, dropped 251).
+All new training, generation and interventions used FP16 AMP without TF32.
+
+**A: No-Go.** Trained on 4,096 matched natural OOF groups, Uniform and AlignNear
+reached 222 and 230 strict hits on the fixed validation bank. The primary
+AlignNear arm regenerated 233/512, with 364/512 Oracle@16 and 100% validity.
+Holding proposals fixed, removing the EOS correction improved hits to 254
+(11 rescues vs 32 regressions with the head; −4.10 pp, paired 95% CI
+−6.64 to −1.76, exact p=.00191). Shuffling prompts only for EOS scoring
+dropped hits to 204. Text sensitivity did not yield better selection.
+Retention NLL was .319242 vs .319421; live generation took 98.68 s
+(192.73 ms/prompt amortized, 9.10 GiB peak allocation).
+
+**B: Gate 1 No-Go.** True-plan greedy reached 123/256 versus null 116
+and same-length shuffle 111 (+7 and +12; both needed +13). No Gate 2
+training, head-to-head comparison or test evaluation. See the
+[paired validation report](M10_PILOT_REPORT.md).
 
 ## M9-3 · Supervised PCDes (Table 2)
 
